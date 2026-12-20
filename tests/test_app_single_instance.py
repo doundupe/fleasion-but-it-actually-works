@@ -161,7 +161,9 @@ def test_single_instance_launch_command_preserves_uri(monkeypatch):
 
     class _TrayStub:
         config_manager = type(
-            'Config', (), {'proxy_mode': 'hosts', 'proxy_features_enabled': False}
+            'Config',
+            (),
+            {'proxy_mode': 'hosts', 'proxy_features_enabled': False, 'legacy_proxy_enabled': False},
         )()
         proxy_master = None
 
@@ -227,6 +229,7 @@ def test_linux_env_proxy_migration_adopts_running_sober_without_relaunch(monkeyp
     events = []
     config = SimpleNamespace(
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         env_proxy_migration_v1_complete=False,
     )
     lifecycle = SimpleNamespace(
@@ -311,6 +314,7 @@ def test_env_proxy_migration_does_not_relaunch_when_proxy_features_are_disabled(
 ):
     config = SimpleNamespace(
         proxy_features_enabled=False,
+        legacy_proxy_enabled=False,
         env_proxy_migration_v1_complete=False,
     )
     lifecycle = SimpleNamespace(
@@ -1253,6 +1257,7 @@ def test_env_proxy_studio_launch_is_completely_untouched(monkeypatch):
     config = SimpleNamespace(
         proxy_mode='env',
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         auto_delete_cache_on_exit=False,
     )
     monitor = app_module.RobloxExitMonitor(config)
@@ -1280,6 +1285,7 @@ def test_windows_desktop_player_launch_uses_env_lifecycle(monkeypatch, tmp_path)
     config = SimpleNamespace(
         proxy_mode='env',
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         auto_delete_cache_on_exit=False,
     )
     lifecycle_calls = []
@@ -1326,6 +1332,7 @@ def test_linux_browser_sober_launch_is_always_adopted_without_relaunch(monkeypat
     config = SimpleNamespace(
         proxy_mode='env',
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         auto_delete_cache_on_exit=False,
     )
     lifecycle_calls = []
@@ -1364,7 +1371,9 @@ def test_linux_browser_sober_launch_is_always_adopted_without_relaunch(monkeypat
 def test_linux_instance_uri_uses_sober_without_env_proxy_relaunch(monkeypatch):
     launches = []
     tray = SimpleNamespace(
-        config_manager=SimpleNamespace(proxy_mode='env', proxy_features_enabled=True),
+        config_manager=SimpleNamespace(
+            proxy_mode='env', proxy_features_enabled=True, legacy_proxy_enabled=True
+        ),
         proxy_master=SimpleNamespace(),
     )
     target = 'roblox://experiences/start?placeId=1'
@@ -1984,6 +1993,7 @@ def test_env_to_hosts_live_switch_avoids_process_restart(monkeypatch):
     config = SimpleNamespace(
         proxy_mode='env',
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         run_on_boot=False,
     )
     tab = SimpleNamespace(
@@ -2016,6 +2026,7 @@ def test_macos_env_to_hosts_installs_helper_before_live_switch(monkeypatch):
     config = SimpleNamespace(
         proxy_mode='env',
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         run_on_boot=False,
     )
     tab = SimpleNamespace(
@@ -2052,6 +2063,7 @@ def test_macos_env_to_hosts_cancelled_helper_install_never_enters_restart(monkey
     config = SimpleNamespace(
         proxy_mode='env',
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         run_on_boot=False,
     )
     combo = SimpleNamespace(
@@ -2087,6 +2099,7 @@ def test_env_to_hosts_with_proxy_disabled_only_persists_mode():
     config = SimpleNamespace(
         proxy_mode='env',
         proxy_features_enabled=False,
+        legacy_proxy_enabled=False,
         run_on_boot=False,
     )
     tab = SimpleNamespace(
@@ -2118,6 +2131,7 @@ def test_env_to_hosts_failed_replacement_rolls_back_mode_and_autostart(monkeypat
     config = SimpleNamespace(
         proxy_mode='env',
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         run_on_boot=True,
     )
     combo = SimpleNamespace(
@@ -2163,6 +2177,7 @@ def test_env_to_hosts_uncertain_replacement_does_not_reclaim_or_rewrite_state(mo
     config = SimpleNamespace(
         proxy_mode='env',
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         run_on_boot=True,
     )
     combo = SimpleNamespace(currentData=lambda: 'hosts')
@@ -2205,6 +2220,7 @@ def test_windows_hosts_to_env_live_switch_rearms_gdk_after_proxy_restart(monkeyp
     config = SimpleNamespace(
         proxy_mode='hosts',
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         run_on_boot=False,
     )
     tab = SimpleNamespace(
@@ -2244,6 +2260,7 @@ def test_macos_uri_watcher_handoff_passes_target_to_special_lifecycle(monkeypatc
     config = SimpleNamespace(
         proxy_mode='env',
         proxy_features_enabled=True,
+        legacy_proxy_enabled=True,
         auto_delete_cache_on_exit=False,
     )
     lifecycle_calls = []

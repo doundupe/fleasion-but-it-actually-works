@@ -4,6 +4,7 @@ import json
 import locale
 import os
 import stat
+import sys
 import threading
 from copy import deepcopy
 from dataclasses import dataclass
@@ -880,6 +881,21 @@ class ConfigManager:
         """Set proxy feature toggle."""
         self.settings['proxy_features_enabled'] = value
         self._save_settings()
+
+    @property
+    def uses_cache_injection(self) -> bool:
+        """Whether replacements are written into Roblox's cache instead of proxied.
+
+        Roblox 0.751+ trusts only its binary-embedded CA bundle, so the MITM
+        proxy can no longer intercept the player. On Windows the proxy features
+        toggle drives cache injection instead.
+        """
+        return sys.platform == 'win32'
+
+    @property
+    def legacy_proxy_enabled(self) -> bool:
+        """Whether the MITM proxy should run; never alongside cache injection."""
+        return self.proxy_features_enabled and not self.uses_cache_injection
 
     @property
     def proxy_mode(self) -> str:

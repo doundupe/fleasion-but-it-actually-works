@@ -287,9 +287,10 @@ class SystemTray:
 
     def _update_tooltip(self):
         """Update the tooltip text based on proxy status."""
-        status = (
-            tr('tray.status.running') if self.proxy_master.is_running else tr('tray.status.stopped')
+        running = self.proxy_master.is_running or (
+            self.config_manager.uses_cache_injection and self.config_manager.proxy_features_enabled
         )
+        status = tr('tray.status.running') if running else tr('tray.status.stopped')
         self.tray.setToolTip(tr('ui.tray.value_value', value0=APP_NAME, value1=status))
 
     def _create_menu(self):
@@ -592,7 +593,12 @@ class SystemTray:
         """Persist and apply the top-level proxy feature toggle."""
         self.config_manager.proxy_features_enabled = enabled
 
-        if enabled:
+        if self.config_manager.uses_cache_injection:
+            # The cache-replacement service follows the toggle on its own; the
+            # MITM proxy would only break Roblox 0.751+, so it never starts
+            if self.proxy_master.is_running:
+                run_in_thread(self.proxy_master.stop)()
+        elif enabled:
             if self.config_manager.proxy_mode == 'env':
                 # Env Proxy binds only a loopback high port. Any protected
                 # macOS cacert.pem fallback is requested only if direct patching fails.

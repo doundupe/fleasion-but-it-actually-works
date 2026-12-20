@@ -109,6 +109,7 @@ class CacheReplacementService:
         except Exception:
             return None
         return hash((
+            bool(getattr(self._config_manager, 'proxy_features_enabled', True)),
             tuple(sorted(map(repr, replacements.items()))),
             tuple(sorted(map(repr, removals))),
             tuple(sorted(map(repr, cdn.items()))),

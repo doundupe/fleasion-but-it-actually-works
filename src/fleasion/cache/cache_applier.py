@@ -456,8 +456,11 @@ class CacheApplier:
         for selectors this path cannot resolve, and the flag says whether an
         enabled rule removes every TexturePack.
         """
-        replacements, removals, cdn, local = self.config_manager.get_all_replacements()
         jobs: list[tuple[int, str, object]] = []
+        if not getattr(self.config_manager, 'proxy_features_enabled', True):
+            # Proxy features off: no rule applies, so every replacement is undone
+            return jobs, [], False
+        replacements, removals, cdn, local = self.config_manager.get_all_replacements()
         skipped: list[tuple[object, str]] = []
         strip_texture_packs = False
 

@@ -218,7 +218,7 @@ def _show_env_proxy_migration(config_manager: ConfigManager, roblox_monitor) -> 
     msg.setText(tr('app.fleasion_has_switched_your_saved_proxy_mode'))
     details = tr('app.env_proxy_migration.details')
     restart_button = None
-    if player_running and config_manager.proxy_features_enabled:
+    if player_running and config_manager.legacy_proxy_enabled:
         if sys.platform.startswith('linux'):
             details += tr(
                 'app.env_proxy_migration.linux_future', client_name=_linux_client_display_name()
@@ -3317,7 +3317,7 @@ class RobloxExitMonitor(QObject):
             and env_lifecycle is not None
             and proxy_master is not None
             and config_manager.proxy_mode == 'env'
-            and config_manager.proxy_features_enabled
+            and config_manager.legacy_proxy_enabled
             and callable(getattr(proxy_master, 'wait_for_env_proxy_ready', None))
         ):
             try:
@@ -3354,7 +3354,7 @@ class RobloxExitMonitor(QObject):
             or self._proxy_master is None
             or self.env_lifecycle is None
             or self.config_manager.proxy_mode != 'env'
-            or not self.config_manager.proxy_features_enabled
+            or not self.config_manager.legacy_proxy_enabled
             or self.env_lifecycle.owns_player
             or self.env_lifecycle.operation_in_progress
         ):
@@ -3454,7 +3454,7 @@ class RobloxExitMonitor(QObject):
                 exe_path = _linux_client_launch_path()
                 if self._mod_manager is not None:
                     self._mod_manager.refresh_roblox_dirs(reapply_if_changed=True)
-                proxy_features_enabled = self.config_manager.proxy_features_enabled
+                proxy_features_enabled = self.config_manager.legacy_proxy_enabled
                 if (
                     self.config_manager.proxy_mode == 'env'
                     and self._proxy_master is not None
@@ -3482,7 +3482,7 @@ class RobloxExitMonitor(QObject):
                         if exe_path is not None:
                             break
                 if exe_path is not None:
-                    proxy_features_enabled = self.config_manager.proxy_features_enabled
+                    proxy_features_enabled = self.config_manager.legacy_proxy_enabled
                     if self._mod_manager is not None:
                         self._mod_manager.refresh_roblox_dirs(reapply_if_changed=True)
                     if (
@@ -3575,8 +3575,8 @@ class RobloxExitMonitor(QObject):
                         'Roblox exited during env-proxy relaunch; skipping auto cache deletion',
                     )
                 elif (
-                    not self.config_manager.proxy_features_enabled
-                    and self.config_manager.enabled_configs
+                    self.config_manager.uses_cache_injection
+                    and self.config_manager.proxy_features_enabled
                 ):
                     # Cache injection stores the replacements inside Roblox's
                     # cache; deleting it would undo every swap on each rejoin
@@ -3614,7 +3614,7 @@ class RobloxExitMonitor(QObject):
             if (
                 not env_proxy_mode
                 and studio_exe_path is not None
-                and self.config_manager.proxy_features_enabled
+                and self.config_manager.legacy_proxy_enabled
             ):
                 if sys.platform == 'darwin':
                     log_buffer.log(
@@ -4377,16 +4377,16 @@ def main():
     # block here until UAC is accepted, denied, or fails.
     _admin_prompt_needed = (
         sys.platform == 'win32'
-        and config_manager.proxy_features_enabled
+        and config_manager.legacy_proxy_enabled
         and config_manager.proxy_mode != 'env'
         and not _is_admin()
     )
     if sys.platform == 'darwin' and config_manager.proxy_mode != 'env':
         from .utils.macos_proxy_helper import helper_is_ready
 
-        start_proxy = config_manager.proxy_features_enabled and helper_is_ready()
+        start_proxy = config_manager.legacy_proxy_enabled and helper_is_ready()
     else:
-        start_proxy = config_manager.proxy_features_enabled and not _admin_prompt_needed
+        start_proxy = config_manager.legacy_proxy_enabled and not _admin_prompt_needed
 
     # Start tracking time wasted from the stored total
     time_tracker.init(config_manager.time_wasted_seconds)
@@ -4579,7 +4579,7 @@ def main():
             log_buffer.log('Autostart', f'Launch autostart sync failed: {exc}')
 
     # Start proxy only if enabled and we have admin rights
-    if start_proxy and config_manager.proxy_features_enabled and config_manager.proxy_mode == 'env':
+    if start_proxy and config_manager.legacy_proxy_enabled and config_manager.proxy_mode == 'env':
         if not _show_env_proxy_stale_hosts_dialog():
             start_proxy = False
             log_buffer.log(
@@ -4590,7 +4590,10 @@ def main():
     if start_proxy:
         proxy_master.start()
         _refresh_managed_read_only_guard()
-    elif not config_manager.proxy_features_enabled:
+    elif config_manager.uses_cache_injection:
+        state = 'on' if config_manager.proxy_features_enabled else 'off'
+        log_buffer.log('Proxy', f'Proxy features {state}: replacements go through the cache')
+    elif not config_manager.legacy_proxy_enabled:
         log_buffer.log('Proxy', 'Proxy features disabled in settings: proxy not started')
     elif sys.platform == 'darwin':
         log_buffer.log('Proxy', 'Waiting for the macOS proxy helper before starting interception')
@@ -4601,7 +4604,7 @@ def main():
         sys.platform == 'win32'
         and start_proxy
         and config_manager.proxy_mode == 'env'
-        and config_manager.proxy_features_enabled
+        and config_manager.legacy_proxy_enabled
     ):
         _arm_windows_gdk_env_proxy_when_ready(proxy_master)
 
@@ -4808,7 +4811,7 @@ def main():
     def _install_macos_helper_and_start_proxy():
         if (
             sys.platform != 'darwin'
-            or not config_manager.proxy_features_enabled
+            or not config_manager.legacy_proxy_enabled
             or proxy_master.is_running
         ):
             return
@@ -4854,7 +4857,7 @@ def main():
             tr('app.fleasion_could_not_install_or_start_the', value0=detail),
         )
 
-    if sys.platform == 'darwin' and config_manager.proxy_features_enabled and not start_proxy:
+    if sys.platform == 'darwin' and config_manager.legacy_proxy_enabled and not start_proxy:
         _install_macos_helper_and_start_proxy()
 
     if _restart_handoff_requested:
@@ -4868,7 +4871,7 @@ def main():
                 'Restart',
                 'Replacement could not claim the single-instance control endpoint',
             )
-        if replacement_ready and config_manager.proxy_features_enabled:
+        if replacement_ready and config_manager.legacy_proxy_enabled:
             if config_manager.proxy_mode == 'env':
                 replacement_ready = proxy_master.wait_for_env_proxy_ready(
                     timeout=30.0,
