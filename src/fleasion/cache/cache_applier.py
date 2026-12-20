@@ -36,6 +36,7 @@ from pathlib import Path
 from ..utils import log_buffer
 from ..utils.paths import APP_CACHE_DIR, STORAGE_DB, STORAGE_DB_GDK
 from .applied_ledger import AppliedLedger
+from .audio_volume import DEFAULT_VOLUME, change_volume, looks_like_audio
 from .rbx_storage import KTX2_MAGIC, RbxStorage, fingerprint, ktx2_kvd, parse_rbxh
 
 _ASSET_URL = 'https://assetdelivery.roblox.com/v1/asset/?id={id}'
@@ -225,9 +226,14 @@ def _decompress_cdn_body(data: bytes) -> bytes:
     return data
 
 
-def _rule_key(orig_id: int, mode: str, value: object) -> str:
-    """Identify one rule's effect on one asset, for the applied-entries ledger."""
-    return f'{orig_id}|{mode}|{value}'
+def _rule_key(orig_id: int, mode: str, value: object, volume: int = DEFAULT_VOLUME) -> str:
+    """Identify one rule's effect on one asset, for the applied-entries ledger.
+
+    The volume is part of it, so changing a rule's volume undoes the old write
+    and applies the new one.
+    """
+    key = f'{orig_id}|{mode}|{value}'
+    return key if volume == DEFAULT_VOLUME else f'{key}|volume={volume}'
 
 
 # --------------------------------------------------------------------------- #
@@ -299,6 +305,7 @@ class CacheApplier:
         # Per-store index metadata carried between passes (incremental rebuild).
         self._index_meta: dict[str, dict] = {}
         self._ledger = AppliedLedger(_LEDGER_DIR)
+        self._volumes: dict[int, int] = {}
 
     # -- cache store discovery ------------------------------------------- #
 
@@ -461,6 +468,8 @@ class CacheApplier:
             # Proxy features off: no rule applies, so every replacement is undone
             return jobs, [], False
         replacements, removals, cdn, local = self.config_manager.get_all_replacements()
+        get_volumes = getattr(self.config_manager, 'get_replacement_volumes', None)
+        self._volumes = get_volumes() if callable(get_volumes) else {}
         skipped: list[tuple[object, str]] = []
         strip_texture_packs = False
 
@@ -498,7 +507,7 @@ class CacheApplier:
         report = ApplyReport()
         jobs, skipped, strip_texture_packs = self._concrete_jobs()
         report.skipped.extend(skipped)
-        active_rules = {_rule_key(orig, mode, value) for orig, mode, value in jobs}
+        active_rules = {self._job_rule(orig, mode, value) for orig, mode, value in jobs}
         if strip_texture_packs:
             active_rules.add(_TEXTUREPACK_RULE)
         if not jobs and not strip_texture_packs and self._ledger.is_empty():
@@ -581,6 +590,12 @@ class CacheApplier:
                 return ids
         return []
 
+    def _job_volume(self, orig_id: int, mode: str) -> int:
+        return DEFAULT_VOLUME if mode == 'remove' else self._volumes.get(orig_id, DEFAULT_VOLUME)
+
+    def _job_rule(self, orig_id: int, mode: str, value: object) -> str:
+        return _rule_key(orig_id, mode, value, self._job_volume(orig_id, mode))
+
     def _apply_one(
         self, orig_id: int, mode: str, value: object, stores: list[RbxStorage], report: ApplyReport
     ) -> None:
@@ -594,6 +609,17 @@ class CacheApplier:
             if replacement is None:
                 report.failed.append((orig_id, f'could not resolve replacement ({mode})'))
                 return
+            volume = self._job_volume(orig_id, mode)
+            if volume != DEFAULT_VOLUME:
+                if not looks_like_audio(replacement):
+                    report.failed.append((orig_id, 'volume only applies to sounds'))
+                    return
+                scaled = change_volume(replacement, volume)
+                if scaled is None:
+                    report.failed.append((orig_id, f'could not change sound volume to {volume}%'))
+                    return
+                replacement = scaled
+        rule = self._job_rule(orig_id, mode, value)
 
         written = 0
         for store in stores:
@@ -607,16 +633,14 @@ class CacheApplier:
                     report.failed.append((orig_id, problem or 'no body'))
                     return
                 if store.replace_entry_body(entry_id, body):
-                    self._ledger.note(
-                        store.db_path, entry_id, _rule_key(orig_id, mode, value), entry.body, body
-                    )
+                    self._ledger.note(store.db_path, entry_id, rule, entry.body, body)
                     written += 1
         if written:
             report.applied.append(orig_id)
             report.entries_written += written
         else:
             if replacement is not None:
-                self._adopt_earlier_write(stores, _rule_key(orig_id, mode, value), replacement)
+                self._adopt_earlier_write(stores, rule, replacement)
             # Not in the cache (yet): the game has not loaded this asset.
             report.unmatched.append(orig_id)
 

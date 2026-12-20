@@ -430,6 +430,26 @@ class ConfigManagerEncodingTests(unittest.TestCase):
             self.assertEqual(cdn_replacements, {})
             self.assertEqual(local_replacements, {})
 
+    def test_rule_volumes_and_volume_only_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_manager_module = self._load_manager_for(Path(tmp))
+
+            manager = config_manager_module.ConfigManager()
+            manager.enabled_configs = ['Default']
+            manager.replacement_rules = [
+                {'name': 'Loud', 'enabled': True, 'replace_ids': ['200'], 'mode': 'id', 'with_id': 900, 'volume': 250},
+                {'name': 'Quiet original', 'enabled': True, 'replace_ids': ['201', 'Audio'], 'mode': 'volume', 'volume': 30},
+                {'name': 'Default volume', 'enabled': True, 'replace_ids': ['202'], 'mode': 'id', 'with_id': 901},
+                {'name': 'Too loud', 'enabled': True, 'replace_ids': ['203'], 'mode': 'id', 'with_id': 902, 'volume': 9000},
+                {'name': 'Off', 'enabled': False, 'replace_ids': ['204'], 'mode': 'volume', 'volume': 50},
+            ]
+
+            replacements, removals, _cdn, _local = manager.get_all_replacements()
+
+            self.assertEqual(replacements, {200: 900, 201: 201, 202: 901, 203: 902})
+            self.assertEqual(removals, set())
+            self.assertEqual(manager.get_replacement_volumes(), {200: 250, 201: 30, 203: 400})
+
     def test_reserved_numeric_asset_type_range_is_not_treated_as_a_type(self):
         with tempfile.TemporaryDirectory() as tmp:
             config_manager_module = self._load_manager_for(Path(tmp))

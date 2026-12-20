@@ -106,10 +106,13 @@ class CacheReplacementService:
         """Fingerprint the enabled replacement rules, to notice toggles and edits."""
         try:
             replacements, removals, cdn, local = self._config_manager.get_all_replacements()
+            get_volumes = getattr(self._config_manager, 'get_replacement_volumes', None)
+            volumes = get_volumes() if callable(get_volumes) else {}
         except Exception:
             return None
         return hash((
             bool(getattr(self._config_manager, 'proxy_features_enabled', True)),
+            tuple(sorted(volumes.items())),
             tuple(sorted(map(repr, replacements.items()))),
             tuple(sorted(map(repr, removals))),
             tuple(sorted(map(repr, cdn.items()))),

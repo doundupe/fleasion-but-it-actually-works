@@ -9,8 +9,9 @@ import threading
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
+from ..cache.audio_volume import DEFAULT_VOLUME, clamp_volume
 from ..utils.paths import CONFIG_DIR, CONFIG_FILE, CONFIGS_FOLDER
 
 # Windows forbids these characters in file and folder names.
@@ -477,6 +478,11 @@ def _normalize_custom_fflag_actions(value: Any) -> dict[str, dict[str, Any]]:
     return normalized
 
 
+
+def _is_concrete_asset_id(value: object) -> TypeGuard[int]:
+    """Whether a parsed rule key is a real asset ID rather than an asset-type selector."""
+    return isinstance(value, int) and value > _RESERVED_ASSET_TYPE_ID_MAX
+
 class ConfigManager:
     """Manages application settings and replacement configurations."""
 
@@ -486,6 +492,9 @@ class ConfigManager:
         self._config_names_signature: tuple[tuple[str, int, int], ...] | None = None
         self._config_data_cache: dict[str, tuple[tuple[int, int] | None, dict]] = {}
         self._all_replacements_cache_signature: tuple | None = None
+        # Per-asset sound volume (percent) of the enabled rules, built with
+        # the replacements cache; only volumes other than 100 are kept
+        self._replacement_volumes: dict[int, int] = {}
         self._all_replacements_cache: (
             tuple[
                 dict[int | str, int],
@@ -1703,6 +1712,11 @@ class ConfigManager:
             else:
                 yield entry
 
+    def get_replacement_volumes(self) -> dict[int, int]:
+        """Sound volume (percent) per asset ID for enabled rules not at 100%."""
+        self.get_all_replacements()
+        return dict(self._replacement_volumes)
+
     def get_all_replacements(
         self,
     ) -> tuple[dict[int | str, int], set[int | str], dict[int | str, str], dict[int | str, str]]:
@@ -1732,6 +1746,7 @@ class ConfigManager:
         removals: set[int | str] = set()
         cdn_replacements: dict[int | str, str] = {}
         local_replacements: dict[int | str, str] = {}
+        volumes: dict[int, int] = {}
 
         for config_name in enabled_configs:
             for rule in self._iter_replacement_rules(self.get_replacement_rules(config_name)):
@@ -1787,8 +1802,25 @@ class ConfigManager:
                             numeric_id = _ASSET_TYPE_IDS[v_lower]
                             parsed_ids.append(numeric_id)
 
+                if mode != 'remove':
+                    # Later rules override earlier ones, volume included
+                    volume = clamp_volume(rule.get('volume', DEFAULT_VOLUME))
+                    for asset_id in parsed_ids:
+                        if _is_concrete_asset_id(asset_id):
+                            volumes[asset_id] = volume
+
                 if mode == 'remove':
                     removals.update(parsed_ids)
+                elif mode == 'volume':
+                    # The original sound itself, only louder or quieter
+                    # Asset-type selectors have no single sound to scale
+                    replacements.update(
+                        {
+                            asset_id: asset_id
+                            for asset_id in parsed_ids
+                            if _is_concrete_asset_id(asset_id)
+                        }
+                    )
                 elif mode == 'cdn':
                     cdn_url = rule.get('cdn_url')
                     if cdn_url:
@@ -1817,6 +1849,9 @@ class ConfigManager:
                     else:
                         removals.update(parsed_ids)
 
+        self._replacement_volumes = {
+            asset_id: volume for asset_id, volume in volumes.items() if volume != DEFAULT_VOLUME
+        }
         self._all_replacements_cache_signature = signature
         self._all_replacements_cache = (
             replacements,

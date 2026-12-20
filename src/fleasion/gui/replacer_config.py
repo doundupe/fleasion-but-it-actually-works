@@ -66,7 +66,9 @@ from ..config.manager import (
     local_replacement_path_for_storage,
     resolve_local_replacement_path,
 )
+from ..cache.audio_volume import DEFAULT_VOLUME, MAX_VOLUME, MIN_VOLUME, clamp_volume
 from .file_drop import FileDropLineEdit, local_file_path_example
+from .modifications_tab import NoWheelSpinBox
 from .json_viewer import JsonTreeViewer
 from .proxy_gate import ProxyGate
 
@@ -1086,6 +1088,17 @@ class ReplacerConfigWindow(QDialog):
         browse_btn.clicked.connect(self._browse_local_file)
         _ensure_text_width(browse_btn, 80)
         replace_layout.addWidget(browse_btn)
+        volume_label = QLabel(tr('replacer.volume.label'))
+        volume_label.setToolTip(tr('replacer.volume.tooltip'))
+        replace_layout.addWidget(volume_label)
+        self.volume_spin = NoWheelSpinBox()
+        self.volume_spin.setRange(MIN_VOLUME, MAX_VOLUME)
+        self.volume_spin.setSingleStep(10)
+        self.volume_spin.setValue(DEFAULT_VOLUME)
+        self.volume_spin.setSuffix(tr('replacer.volume.suffix'))
+        self.volume_spin.setToolTip(tr('replacer.volume.tooltip'))
+        _ensure_text_width(self.volume_spin, 70)
+        replace_layout.addWidget(self.volume_spin)
         edit_layout.addLayout(replace_layout)
 
         # Buttons
@@ -1400,9 +1413,15 @@ class ReplacerConfigWindow(QDialog):
         elif mode == 'remove':
             action = tr('replacer.action.remove')
             replace_with = '-'
+        elif mode == 'volume':
+            action = tr('replacer.action.volume')
+            replace_with = tr('replacer.volume.original')
         else:
             action = mode.upper()
             replace_with = '-'
+        volume = clamp_volume(rule.get('volume', DEFAULT_VOLUME))
+        if volume != DEFAULT_VOLUME and mode != 'remove':
+            replace_with = f'{replace_with} ({volume}%)'
 
         id_count = len(rule.get('replace_ids', []))
         if group_depth is None:
@@ -2525,6 +2544,7 @@ class ReplacerConfigWindow(QDialog):
         self.name_entry.clear()
         self.replace_entry.clear()
         self.replacement_entry.clear()
+        self.volume_spin.setValue(DEFAULT_VOLUME)
 
     def _detect_mode(self, value: str) -> tuple[str, dict]:
         """Auto-detect mode from replacement value.
@@ -2578,6 +2598,13 @@ class ReplacerConfigWindow(QDialog):
             'mode': mode,
             'enabled': True,
         }
+
+        volume = self.volume_spin.value()
+        if volume != DEFAULT_VOLUME:
+            rule['volume'] = volume
+            if mode == 'id' and not extra:
+                # Nothing to replace with: keep the original sound at this volume
+                rule['mode'] = mode = 'volume'
 
         if mode == 'id':
             if 'with_id' in extra:
@@ -2663,6 +2690,7 @@ class ReplacerConfigWindow(QDialog):
         self._clear_entries()
         self.name_entry.setText(rule.get('name', ''))
         self.replace_entry.setText(', '.join(str(x) for x in rule.get('replace_ids', [])))
+        self.volume_spin.setValue(clamp_volume(rule.get('volume', DEFAULT_VOLUME)))
 
         # Determine mode and set replacement field
         mode = rule.get('mode', 'id')
