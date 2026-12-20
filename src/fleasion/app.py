@@ -54,7 +54,6 @@ from .utils import (
     log_buffer,
     open_folder,
     run_in_thread,
-    start_update_check,
     terminate_roblox,
     time_tracker,
     wait_for_roblox_exit,
@@ -4546,9 +4545,6 @@ def main():
     # Start PreJsons download in background
     run_in_thread(download_prejsons)()
 
-    # Check for updates in the background
-    start_update_check()
-
     # Sync launch integrations on every launch (updates if launch method changed).
     # All platforms use per-user launch entries and reconcile from the normal
     # non-elevated GUI process.
@@ -4730,6 +4726,12 @@ def main():
 
     # Create system tray
     tray = SystemTray(app, config_manager, proxy_master, mod_manager, roblox_monitor)
+
+    # Look for updates now and periodically; an update installs in place and
+    # restarts Fleasion while Roblox keeps running
+    from .utils.updater import start_update_polling
+
+    start_update_polling(exit_app=lambda: tray._exit_app(preserve_roblox=True))
     tray_ref['tray'] = tray
     _single_instance_tray = tray
     app.aboutToQuit.connect(tray.cleanup_tray_icon)

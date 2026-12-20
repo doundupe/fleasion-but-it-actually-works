@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping
 from functools import cached_property
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 from urllib.parse import urlsplit
 
 import requests
@@ -17,11 +18,27 @@ if TYPE_CHECKING:
 
 
 class ReleaseCandidate(NamedTuple):
-    """A parsed GitHub release eligible for an application update."""
+    """A parsed GitHub release eligible for an application update.
+
+    ``asset_url`` is the direct download of this platform's build, or empty when
+    the release has none; ``asset_digest`` is GitHub's ``sha256:<hex>`` for it
+    when published.
+    """
 
     version: Version
     tag: str
     html_url: str
+    asset_url: str = ''
+    asset_size: int = 0
+    asset_digest: str = ''
+    notes: str = ''
+
+
+def platform_asset_suffix() -> str:
+    """Return the release asset name ending built for this platform, if any."""
+    if sys.platform == 'win32':
+        return '-Windows.exe'
+    return ''
 
 
 class UpdateResolver:
@@ -128,11 +145,42 @@ class UpdateResolver:
 
         html_value = release.get('html_url')
         html_url = html_value.strip() if isinstance(html_value, str) else ''
+        body = release.get('body')
+        asset_url, asset_size, asset_digest = self._platform_asset(release.get('assets'))
         return ReleaseCandidate(
             version=candidate,
             tag=tag,
             html_url=html_url or self.releases_page,
+            asset_url=asset_url,
+            asset_size=asset_size,
+            asset_digest=asset_digest,
+            notes=body.strip() if isinstance(body, str) else '',
         )
+
+    @staticmethod
+    def _platform_asset(assets: object) -> tuple[str, int, str]:
+        """Return (download url, size, digest) of this platform's release build."""
+        suffix = platform_asset_suffix()
+        if not suffix or not isinstance(assets, list):
+            return '', 0, ''
+        for raw in cast('list[object]', assets):
+            if not isinstance(raw, Mapping):
+                continue
+            asset = cast('Mapping[str, object]', raw)
+            name = asset.get('name')
+            url = asset.get('browser_download_url')
+            if not isinstance(name, str) or not isinstance(url, str):
+                continue
+            if not name.endswith(suffix) or not url.startswith('https://github.com/'):
+                continue
+            size = asset.get('size')
+            digest = asset.get('digest')
+            return (
+                url,
+                size if isinstance(size, int) else 0,
+                digest if isinstance(digest, str) else '',
+            )
+        return '', 0, ''
 
     def select_update(self, release_data: object) -> ReleaseCandidate | None:
         """Select the highest eligible release for the installed update channel."""
