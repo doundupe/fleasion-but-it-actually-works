@@ -67,3 +67,26 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         'Rerun pytest outside the restricted sandbox.',
         returncode=2,
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_roblox_login_store(tmp_path, monkeypatch):
+    """Keep tests from rewriting the developer's real Roblox login.
+
+    Account switching writes ``.ROBLOSECURITY`` into Roblox's own
+    ``RobloxCookies.dat``; any test reaching that write with the default path
+    would log the developer out. Point every module's copy of the path at a
+    scratch file instead.
+    """
+    import sys
+
+    fake = tmp_path / 'isolated-roblox-login' / 'RobloxCookies.dat'
+    for name in ('fleasion.utils.roblox_auth', 'fleasion.gui.rando_stuff_tab'):
+        module = sys.modules.get(name)
+        if module is None:
+            try:
+                module = __import__(name, fromlist=['_'])
+            except Exception:
+                continue
+        if hasattr(module, 'ROBLOX_COOKIES_PATH'):
+            monkeypatch.setattr(module, 'ROBLOX_COOKIES_PATH', fake)
