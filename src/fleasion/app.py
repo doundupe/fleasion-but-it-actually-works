@@ -4101,6 +4101,7 @@ def main():
     _parser.add_argument('--cleanup-hosts', action='store_true', help=_ap.SUPPRESS)
     _parser.add_argument('--fleasion-gdk-debugger', action='store_true', help=_ap.SUPPRESS)
     _parser.add_argument('--microprofile', action='store_true', help=_ap.SUPPRESS)
+    _parser.add_argument('--update-self-test', action='store_true', help=_ap.SUPPRESS)
     _parser.add_argument(
         '--install-linux-privileged-helper',
         action='store_true',
@@ -4112,6 +4113,15 @@ def main():
         help='Allow active sudo/wheel users to run the Linux proxy helper without future prompts',
     )
     _args, _ = _parser.parse_known_args()
+    if _args.update_self_test:
+        # The updater runs a downloaded build this way before swapping it in:
+        # reaching here proves the bundle unpacked and its imports loaded
+        import ssl  # noqa: F401
+
+        from PyQt6.QtWidgets import QApplication as _SelfTestApp
+
+        _SelfTestApp(sys.argv[:1])
+        sys.exit(0)
     if _args.fleasion_gdk_debugger:
         from .utils.platform_windows import run_gdk_debugger_command_line
 

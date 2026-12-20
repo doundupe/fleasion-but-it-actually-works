@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import subprocess
 import sys
 import threading
 import webbrowser
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
 UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000
 _DOWNLOAD_CHUNK = 1 << 20
 _NOTES_MAX_CHARS = 4000
+# A cold one-file start unpacks ~80 MB before Python runs
+_SELF_TEST_TIMEOUT = 120.0
 
 
 class QtUpdateChecker(QObject):
@@ -88,7 +91,7 @@ def can_install_in_place(release: ReleaseCandidate) -> bool:
 def _staging_paths(exe: Path) -> tuple[Path, Path, Path]:
     """Return the download, previous-version and failed-version paths next to ``exe``."""
     return (
-        exe.with_name(f'.{exe.name}.update.part'),
+        exe.with_name(f'{exe.stem}.update{exe.suffix}'),
         exe.with_name(f'{exe.name}.old'),
         exe.with_name(f'{exe.name}.failed'),
     )
@@ -129,6 +132,33 @@ def verify_download(path: Path, release: ReleaseCandidate) -> str | None:
     return None
 
 
+def self_test_build(path: Path) -> str | None:
+    """Start a downloaded build in self-test mode; return why it failed, if it did.
+
+    ``--update-self-test`` exits right after the bundle has unpacked and its
+    imports and Qt have loaded, so a broken build is caught before it replaces
+    the working one.
+    """
+    env = os.environ.copy()
+    # A fresh one-file runtime, not this process's unpacked bundle
+    env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+    try:
+        result = subprocess.run(
+            [str(path), '--update-self-test'],
+            env=env,
+            timeout=_SELF_TEST_TIMEOUT,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return 'the new version did not finish starting'
+    except OSError as exc:
+        return f'the new version could not be started: {exc}'
+    if result.returncode != 0:
+        return f'the new version failed to start (exit code {result.returncode})'
+    return None
+
+
 def swap_in_update(exe: Path, staged: Path) -> Path:
     """Move ``staged`` into ``exe``'s place and return where the old file went.
 
@@ -161,6 +191,7 @@ class _Downloader(QObject):
     """Stream a release asset to disk off the UI thread."""
 
     progress = pyqtSignal(int, int)  # (received, total)
+    checking = pyqtSignal()  # download complete, self-test running
     done = pyqtSignal(str)  # downloaded path
     failed = pyqtSignal(str)
 
@@ -189,6 +220,9 @@ class _Downloader(QObject):
                         received += len(chunk)
                         self.progress.emit(received, total)
             problem = verify_download(self.target, self.release)
+            if problem is None:
+                self.checking.emit()
+                problem = self_test_build(self.target)
             if problem:
                 raise ValueError(problem)
         except Exception as exc:
@@ -350,6 +384,7 @@ class UpdateManager(QObject):
         self._downloader = downloader
         progress.canceled.connect(downloader.cancelled.set)
         downloader.progress.connect(self._on_progress)
+        downloader.checking.connect(self._on_checking)
         downloader.failed.connect(self._on_failed)
         self._release = release
         downloader.done.connect(self._on_downloaded)
@@ -359,6 +394,12 @@ class UpdateManager(QObject):
     def _on_downloaded(self, path: str) -> None:
         if self._release is not None:
             self._install(self._release, Path(path))
+
+    def _on_checking(self) -> None:
+        if self._progress is not None and self._release is not None:
+            latest = UpdateResolver.display_version(self._release.tag)
+            self._progress.setLabelText(tr('ui.utils.updater.checking', value0=latest))
+            self._progress.setValue(100)
 
     def _on_progress(self, received: int, total: int) -> None:
         if self._progress is not None and total > 0:
@@ -400,14 +441,16 @@ class UpdateManager(QObject):
             return
         log_buffer.log('Update', f'Installed Fleasion {latest}; restarting into it')
 
-        from ..app import RestartHandoffUncertain, restart_fleasion_normally
+        from ..app import restart_fleasion_normally
 
+        # The build already passed its self-test. The verified handoff needs
+        # an elevated process on Windows, so this is a plain relaunch: the new
+        # process takes over the single-instance slot from this one.
         try:
-            restarted = restart_fleasion_normally(verify_startup=True)
-        except RestartHandoffUncertain as exc:
-            # The new version may be running; keep it rather than fight over the slot
-            log_buffer.log('Update', f'Restart handoff uncertain after update: {exc}')
-            restarted = True
+            restarted = restart_fleasion_normally()
+        except Exception as exc:
+            log_buffer.log('Update', f'Relaunch after update failed: {exc}')
+            restarted = False
         if not restarted:
             try:
                 roll_back_update(exe, old)

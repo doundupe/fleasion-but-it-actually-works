@@ -1844,6 +1844,7 @@ ENGLISH: dict[str, str] = {
     'ui.utils.updater.ready_to_install': 'Fleasion {value0} is available (you have {value1}).\n\nInstall it now? Fleasion restarts on its own; Roblox stays open.',
     'ui.utils.updater.whats_new': "What's new",
     'ui.utils.updater.downloading': 'Downloading Fleasion {value0}...',
+    'ui.utils.updater.checking': 'Checking Fleasion {value0}...',
     'ui.utils.updater.restarting': 'Installing Fleasion {value0} and restarting...',
     'ui.utils.updater.install_failed': 'Update failed',
     'ui.utils.updater.install_failed_body': 'Fleasion could not install the update:\n{value0}\n\nYour current version was kept. You can download the update from the releases page instead.',
