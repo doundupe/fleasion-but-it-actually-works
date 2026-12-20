@@ -4609,22 +4609,24 @@ def main():
     # builds whose binary-embedded CA bundle defeats the MITM proxy (0.751+).
     # It edits the local rbx-storage cache directly, needing no admin or proxy,
     # and re-applies whenever Roblox rewrites the cache.
-    # Gated on enabled configs, not proxy features: on builds whose embedded CA
-    # defeats the proxy (0.751+), the user runs this with the env proxy OFF so
-    # Roblox still connects, while replacements are applied straight to the cache.
+    # Not gated on proxy features: on builds whose embedded CA defeats the proxy
+    # (0.751+), the user runs this with the env proxy OFF so Roblox still
+    # connects, while replacements are applied straight to the cache. It also
+    # runs with every config disabled, to undo earlier replacements and to pick
+    # up a config enabled later; a pass with no rules and nothing to undo is a
+    # no-op.
     cache_replacement_service = None
-    if config_manager.enabled_configs:
-        try:
-            from .cache.cache_service import CacheReplacementService
-            from .utils.roblox_auth import get_roblosecurity as _cache_cookie
+    try:
+        from .cache.cache_service import CacheReplacementService
+        from .utils.roblox_auth import get_roblosecurity as _cache_cookie
 
-            cache_replacement_service = CacheReplacementService(
-                config_manager, cookie_provider=_cache_cookie
-            )
-            cache_replacement_service.start()
-            atexit.register(cache_replacement_service.stop)
-        except Exception as exc:
-            log_buffer.log('Cache', f'Cache-replacement service failed to start: {exc}')
+        cache_replacement_service = CacheReplacementService(
+            config_manager, cookie_provider=_cache_cookie
+        )
+        cache_replacement_service.start()
+        atexit.register(cache_replacement_service.stop)
+    except Exception as exc:
+        log_buffer.log('Cache', f'Cache-replacement service failed to start: {exc}')
 
     # Env Proxy owns the selected Player/client lifecycle independently of Studio.
     from .proxy.env_lifecycle import EnvProxyLifecycleController

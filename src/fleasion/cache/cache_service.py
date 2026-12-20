@@ -102,9 +102,23 @@ class CacheReplacementService:
                 continue
         return sig
 
+    def _rules_signature(self) -> int | None:
+        """Fingerprint the enabled replacement rules, to notice toggles and edits."""
+        try:
+            replacements, removals, cdn, local = self._config_manager.get_all_replacements()
+        except Exception:
+            return None
+        return hash((
+            tuple(sorted(map(repr, replacements.items()))),
+            tuple(sorted(map(repr, removals))),
+            tuple(sorted(map(repr, cdn.items()))),
+            tuple(sorted(map(repr, local.items()))),
+        ))
+
     def _run(self) -> None:
         applier = CacheApplier(self._config_manager, self._cookie_provider)
         last_sig: dict[str, tuple[float, int]] = {}
+        last_rules = self._rules_signature()
         # Apply once at startup regardless of current cache state.
         self._apply(applier)
         last_sig = self._signatures()
@@ -115,6 +129,11 @@ class CacheReplacementService:
                 break
             forced = self._wake.is_set()
             self._wake.clear()
+            # A rule toggled or edited takes effect at once, even with Roblox closed
+            rules = self._rules_signature()
+            if rules != last_rules:
+                last_rules = rules
+                forced = True
             sig = self._signatures()
             if not forced and sig == last_sig:
                 continue
