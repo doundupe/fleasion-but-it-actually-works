@@ -35,6 +35,7 @@ from pathlib import Path
 
 from ..utils import log_buffer
 from ..utils.paths import APP_CACHE_DIR, STORAGE_DB, STORAGE_DB_GDK
+from .applied_ledger import AppliedLedger
 from .rbx_storage import KTX2_MAGIC, RbxStorage, fingerprint, ktx2_kvd, parse_rbxh
 
 _ASSET_URL = 'https://assetdelivery.roblox.com/v1/asset/?id={id}'
@@ -67,11 +68,13 @@ _RESERVED_ASSET_TYPE_ID_MAX = 1000
 _TEXTUREPACK_TYPE_ID = 63
 _TEXTUREPACK_KEYS = {_TEXTUREPACK_TYPE_ID, str(_TEXTUREPACK_TYPE_ID), 'TexturePack'}
 
-# Neutral 1x1 RGBA values for a stripped TexturePack's linear maps.
 # Body written over TexturePack slot textures; anything that is not an image
 # makes the load fail, as dropping the request from the batch used to
 _REMOVED_TEXTURE = b'FLEASION: TexturePack removed\x00'
 _PACK_HASH_MAP = APP_CACHE_DIR / 'texturepack_hashes.json'
+# Overwritten entries and their original bodies, for undoing disabled rules
+_LEDGER_DIR = APP_CACHE_DIR / 'applied'
+_TEXTUREPACK_RULE = 'texturepack:remove'
 
 _JOIN_RE = re.compile(rb"Joining game '[^']*' place (\d+)")
 
@@ -222,6 +225,11 @@ def _decompress_cdn_body(data: bytes) -> bytes:
     return data
 
 
+def _rule_key(orig_id: int, mode: str, value: object) -> str:
+    """Identify one rule's effect on one asset, for the applied-entries ledger."""
+    return f'{orig_id}|{mode}|{value}'
+
+
 # --------------------------------------------------------------------------- #
 # Report.                                                                      #
 # --------------------------------------------------------------------------- #
@@ -235,6 +243,7 @@ class ApplyReport:
     skipped: list[tuple[object, str]] = field(default_factory=list)  # wildcards etc.
     entries_written: int = 0
     texturepack_maps_stripped: int = 0
+    restored: int = 0  # entries put back because their rule was turned off
     place_id: int | None = None
 
     @property
@@ -248,6 +257,8 @@ class ApplyReport:
         )
         if self.texturepack_maps_stripped:
             text += f', {self.texturepack_maps_stripped} TexturePack maps stripped'
+        if self.restored:
+            text += f', {self.restored} restored'
         if self.place_id:
             text += f' (place {self.place_id})'
         return text
@@ -287,6 +298,7 @@ class CacheApplier:
         self._ktx2_conversions: dict[str, bytes | None] = {}
         # Per-store index metadata carried between passes (incremental rebuild).
         self._index_meta: dict[str, dict] = {}
+        self._ledger = AppliedLedger(_LEDGER_DIR)
 
     # -- cache store discovery ------------------------------------------- #
 
@@ -483,7 +495,10 @@ class CacheApplier:
         report = ApplyReport()
         jobs, skipped, strip_texture_packs = self._concrete_jobs()
         report.skipped.extend(skipped)
-        if not jobs and not strip_texture_packs:
+        active_rules = {_rule_key(orig, mode, value) for orig, mode, value in jobs}
+        if strip_texture_packs:
+            active_rules.add(_TEXTUREPACK_RULE)
+        if not jobs and not strip_texture_packs and self._ledger.is_empty():
             return report
 
         self._active_place = detect_current_place_id()
@@ -512,6 +527,12 @@ class CacheApplier:
                 report.unmatched.append(orig)
             return report
         try:
+            # Undo first, so a rule that now targets the same entry rewrites it
+            for store in stores:
+                try:
+                    report.restored += self._restore_disabled(store, active_rules)
+                except Exception as exc:
+                    log_buffer.log('Cache', f'Restoring disabled rules failed: {type(exc).__name__}: {exc}')
             for orig_id, mode, value in jobs:
                 try:
                     self._apply_one(orig_id, mode, value, stores, report)
@@ -528,6 +549,7 @@ class CacheApplier:
         finally:
             for store in stores:
                 store.close()
+            self._ledger.save()
 
         log_buffer.log('Cache', f'Cache apply: {report.summary()}')
         return report
@@ -556,7 +578,9 @@ class CacheApplier:
                 return ids
         return []
 
-    def _apply_one(self, orig_id, mode, value, stores, report: ApplyReport) -> None:
+    def _apply_one(
+        self, orig_id: int, mode: str, value: object, stores: list[RbxStorage], report: ApplyReport
+    ) -> None:
         candidates = self._original_candidate_bodies(orig_id)
         if not candidates:
             report.failed.append((orig_id, 'could not download original (private to another place?)'))
@@ -580,13 +604,29 @@ class CacheApplier:
                     report.failed.append((orig_id, problem or 'no body'))
                     return
                 if store.replace_entry_body(entry_id, body):
+                    self._ledger.note(
+                        store.db_path, entry_id, _rule_key(orig_id, mode, value), entry.body, body
+                    )
                     written += 1
         if written:
             report.applied.append(orig_id)
             report.entries_written += written
         else:
+            if replacement is not None:
+                self._adopt_earlier_write(stores, _rule_key(orig_id, mode, value), replacement)
             # Not in the cache (yet): the game has not loaded this asset.
             report.unmatched.append(orig_id)
+
+    def _adopt_earlier_write(self, stores: list[RbxStorage], rule: str, replacement: bytes) -> None:
+        """Record an entry this rule replaced before the ledger existed.
+
+        Its original is gone, so turning the rule off drops the entry and Roblox
+        downloads the asset again.
+        """
+        for store in stores:
+            entry_id = store.find_entry_for_body(replacement)
+            if entry_id is not None and not self._ledger.has(store.db_path, entry_id):
+                self._ledger.note(store.db_path, entry_id, rule, replacement, replacement)
 
     def _strip_texture_packs(self, store: RbxStorage) -> int:
         """Make every cached TexturePack slot fail to load ("remove TexturePack").
@@ -604,9 +644,40 @@ class CacheApplier:
         broken = 0
         for content_hash in hashes:
             for id_hex in store.find_ktx2_by_content_hash(content_hash):
+                blob = store.read_blob(id_hex)
+                entry = parse_rbxh(blob) if blob else None
+                if entry is None:
+                    continue
                 if store.replace_entry_body(id_hex, _REMOVED_TEXTURE):
+                    self._ledger.note(
+                        store.db_path, id_hex, _TEXTUREPACK_RULE, entry.body, _REMOVED_TEXTURE
+                    )
                     broken += 1
         return broken
+
+    def _restore_disabled(self, store: RbxStorage, active_rules: set[str]) -> int:
+        """Undo entries whose rule is no longer enabled; return how many.
+
+        An entry is only touched while it still holds the body Fleasion wrote.
+        It gets its saved original back, or is dropped when there is none so
+        Roblox downloads the asset again.
+        """
+        restored = 0
+        for entry_id, rec in self._ledger.records(store.db_path).items():
+            if rec.rule in active_rules:
+                continue
+            blob = store.read_blob(entry_id)
+            entry = parse_rbxh(blob) if blob else None
+            if entry is not None and fingerprint(entry.body) == (rec.written_md5, rec.written_size):
+                original = self._ledger.backup(store.db_path, entry_id) if rec.has_backup else None
+                if original is not None:
+                    done = store.replace_entry_body(entry_id, original)
+                else:
+                    done = store.delete_entry(entry_id)
+                if done:
+                    restored += 1
+            self._ledger.forget(store.db_path, entry_id)
+        return restored
 
     def _texturepack_content_hashes(self, urls: dict[str, str]) -> set[str]:
         """Map TexturePack CDN hashes to KTX2 contentHashes, remembering them.
