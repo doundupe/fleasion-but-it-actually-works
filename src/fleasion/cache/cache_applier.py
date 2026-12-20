@@ -1,0 +1,651 @@
+"""Apply Fleasion asset replacements by editing Roblox's on-disk cache.
+
+This is the client-untouched replacement path for Roblox builds (0.751+) whose
+TLS trust is a binary-embedded CA bundle, where the MITM proxy can no longer
+intercept asset traffic. Instead of rewriting a live HTTP response, it finds the
+entry Roblox already cached for a target asset and swaps in the replacement
+bytes, with the RBXH checksum recomputed (see ``rbx_storage``). Roblox serves
+the replacement the next time the asset loads (rejoin / respawn).
+
+Content entries on these builds carry no URL and no headers, and the cache key
+is an opaque hash, so a target is located from its content. The original asset
+is downloaded from asset-delivery (with the user's login and the current
+place's ``Roblox-Place-Id``, which private game assets require) and matched
+against the cache in three ways, strongest first:
+
+1. exact bytes (MD5 + length): raw images, audio, rbxm models;
+2. texture ``contentHash``: transcoded KTX2 textures are split into several
+   mip-pack entries that all share Roblox's ``contentHash`` metadata key;
+3. mesh near-match: the client patches a few header bytes of v7 meshes (LOD
+   type, recomputed bounds) before caching, so the cached copy is the download
+   with 1-3 bytes changed and the same length.
+
+The original must already be cached, i.e. the game loaded it at least once.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..utils import log_buffer
+from ..utils.paths import APP_CACHE_DIR, STORAGE_DB, STORAGE_DB_GDK
+from .rbx_storage import KTX2_MAGIC, RbxStorage, fingerprint, ktx2_kvd, parse_rbxh
+
+_ASSET_URL = 'https://assetdelivery.roblox.com/v1/asset/?id={id}'
+
+# Base64 contentRepresentationPriorityList asking asset-delivery for an image's
+# transcoded KTX2 form. The response is the texture's first mip pack (packIndex
+# 0); it carries the same ``contentHash`` as every other pack Roblox cached for
+# that texture, which is what we match on. Decodes to:
+#   [{"format":"ktx2","majorVersion":"8","fidelity":"/////AE="},
+#    {"format":"ktx2","majorVersion":"7rdo","fidelity":"/////AE="}]
+_KTX2_PRIORITY_LIST = (
+    'W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjgiLCJmaWRlbGl0eSI6Ii8vLy8v'
+    'QUU9In0seyJmb3JtYXQiOiJrdHgyIiwibWFqb3JWZXJzaW9uIjoiN3JkbyIsImZpZGVsaXR5'
+    'IjoiLy8vLy9BRT0ifV0%3D'
+)
+
+_IMAGE_MAGICS = (
+    (b'\x89PNG\r\n\x1a\n', 'png'),
+    (b'\xff\xd8\xff', 'jpeg'),
+    (b'GIF87a', 'gif'),
+    (b'GIF89a', 'gif'),
+    (b'RIFF', 'webp'),  # followed by WEBP; good enough as a sniff
+    (b'\xabKTX 20\xbb\r\n\x1a\n', 'ktx2'),
+    (b'\xabKTX 11\xbb\r\n\x1a\n', 'ktx'),
+)
+
+# Roblox reserves low numbers for asset-type selectors; bare ids below this are
+# type/slot wildcards in Fleasion configs, not concrete assets.
+_RESERVED_ASSET_TYPE_ID_MAX = 1000
+_TEXTUREPACK_TYPE_ID = 63
+_TEXTUREPACK_KEYS = {_TEXTUREPACK_TYPE_ID, str(_TEXTUREPACK_TYPE_ID), 'TexturePack'}
+
+# Neutral 1x1 RGBA values for a stripped TexturePack's linear maps.
+# Body written over TexturePack slot textures; anything that is not an image
+# makes the load fail, as dropping the request from the batch used to
+_REMOVED_TEXTURE = b'FLEASION: TexturePack removed\x00'
+_PACK_HASH_MAP = APP_CACHE_DIR / 'texturepack_hashes.json'
+
+_JOIN_RE = re.compile(rb"Joining game '[^']*' place (\d+)")
+
+
+# --------------------------------------------------------------------------- #
+# Current place detection.                                                     #
+# --------------------------------------------------------------------------- #
+
+
+def detect_current_place_id() -> int | None:
+    """Return the place the Roblox player most recently joined, from its logs.
+
+    Private game assets (weapon sounds, meshes) only download with the
+    ``Roblox-Place-Id`` of a place that uses them.
+    """
+    logs: list[Path] = []
+    for db in (STORAGE_DB, STORAGE_DB_GDK):
+        log_dir = Path(db).parent / 'logs'
+        try:
+            logs.extend(log_dir.glob('*Player*.log'))
+        except OSError:
+            continue
+    try:
+        logs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return None
+    for path in logs[:4]:
+        try:
+            with path.open('rb') as handle:
+                handle.seek(0, 2)
+                size = handle.tell()
+                handle.seek(max(0, size - 8 * 1024 * 1024))
+                tail = handle.read()
+        except OSError:
+            continue
+        matches = _JOIN_RE.findall(tail)
+        if matches:
+            return int(matches[-1])
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Blank / converted payloads.                                                  #
+# --------------------------------------------------------------------------- #
+
+
+def _bundled_empty(name: str) -> bytes | None:
+    """Read one of Fleasion's bundled silent/empty assets (frozen-build aware)."""
+    if getattr(sys, 'frozen', False) and getattr(sys, '_MEIPASS', None):
+        base = Path(sys._MEIPASS) / 'fleasion' / 'modifications' / 'bundled'
+    else:
+        base = Path(__file__).resolve().parent.parent / 'modifications' / 'bundled'
+    try:
+        return (base / name).read_bytes()
+    except OSError:
+        return None
+
+
+_BLANK_CACHE: dict[object, bytes | None] = {}
+
+
+def _solid_ktx2(rgba: bytes) -> bytes | None:
+    """A 1x1 uncompressed RGBA8 KTX2 of one colour (built once per colour)."""
+    key = ('ktx2', rgba)
+    if key in _BLANK_CACHE:
+        return _BLANK_CACHE[key]
+    data: bytes | None = None
+    try:
+        from .tools.rgba_ktx2 import write_rgba8_ktx2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'solid.ktx2'
+            write_rgba8_ktx2(rgba, 1, 1, out)
+            data = out.read_bytes()
+    except Exception as exc:
+        log_buffer.log('Cache', f'Could not build a 1x1 KTX2: {type(exc).__name__}: {exc}')
+    _BLANK_CACHE[key] = data
+    return data
+
+
+def _blank_for_body(body: bytes) -> tuple[bytes | None, str]:
+    """Pick an empty payload of the same kind as a cached body.
+
+    Returns (payload, kind); payload is None when the kind cannot be blanked
+    safely (the entry is then left alone rather than corrupted).
+    """
+    head = body[:16]
+    if head.startswith(b'version '):
+        kind, name = 'mesh', 'empty.mesh'
+    elif head.startswith(b'OggS'):
+        kind, name = 'ogg', 'empty.ogg'
+    elif head[:3] == b'ID3' or (len(head) > 1 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        kind, name = 'mp3', 'empty.mp3'
+    elif head.startswith(b'\x89PNG'):
+        kind, name = 'png', 'empty.tex'  # bundled 1x1 PNG
+    elif head.startswith(KTX2_MAGIC):
+        return _solid_ktx2(b'\x00\x00\x00\x00'), 'ktx2'
+    else:
+        return None, f'unsupported type {head[:4].hex()}'
+    if name not in _BLANK_CACHE:
+        _BLANK_CACHE[name] = _bundled_empty(name)
+    return _BLANK_CACHE[name], kind
+
+
+def _image_to_ktx2(data: bytes) -> bytes | None:
+    """Convert a PNG/JPEG/WebP image to an uncompressed RGBA8 KTX2 with mips."""
+    if data[:12] == KTX2_MAGIC:
+        return data
+    try:
+        from PIL import Image
+
+        from .tools.rgba_ktx2 import write_rgba8_ktx2
+
+        with Image.open(io.BytesIO(data)) as img:
+            rgba = img.convert('RGBA')
+            width, height = rgba.size
+            raw = rgba.tobytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'replacement.ktx2'
+            write_rgba8_ktx2(raw, width, height, out)
+            return out.read_bytes()
+    except Exception as exc:
+        log_buffer.log('Cache', f'Could not convert replacement to KTX2: {type(exc).__name__}: {exc}')
+        return None
+
+
+def _looks_like_image(data: bytes) -> bool:
+    head = data[:16]
+    for magic, _kind in _IMAGE_MAGICS:
+        if head.startswith(magic):
+            return True
+    return False
+
+
+def _decompress_cdn_body(data: bytes) -> bytes:
+    """Undo the zstd or gzip transfer encoding of a contentdelivery body."""
+    try:
+        if data[:4] == b'\x28\xb5\x2f\xfd':
+            from compression import zstd
+
+            return zstd.decompress(data)
+        if data[:2] == b'\x1f\x8b':
+            import gzip
+
+            return gzip.decompress(data)
+    except Exception:
+        return b''
+    return data
+
+
+# --------------------------------------------------------------------------- #
+# Report.                                                                      #
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class ApplyReport:
+    applied: list[int] = field(default_factory=list)
+    unmatched: list[int] = field(default_factory=list)  # original not in cache
+    failed: list[tuple[int, str]] = field(default_factory=list)
+    skipped: list[tuple[object, str]] = field(default_factory=list)  # wildcards etc.
+    entries_written: int = 0
+    texturepack_maps_stripped: int = 0
+    place_id: int | None = None
+
+    @property
+    def total_applied(self) -> int:
+        return len(self.applied)
+
+    def summary(self) -> str:
+        text = (
+            f'{len(self.applied)} applied, {len(self.unmatched)} not-yet-cached, '
+            f'{len(self.failed)} failed, {len(self.skipped)} skipped'
+        )
+        if self.texturepack_maps_stripped:
+            text += f', {self.texturepack_maps_stripped} TexturePack maps stripped'
+        if self.place_id:
+            text += f' (place {self.place_id})'
+        return text
+
+
+# --------------------------------------------------------------------------- #
+# Applier.                                                                     #
+# --------------------------------------------------------------------------- #
+
+
+class CacheApplier:
+    """Resolve Fleasion replacement rules and write them into Roblox's cache.
+
+    Parameters
+    ----------
+    config_manager:
+        Provides ``get_all_replacements()`` (the enabled configs' rules).
+    cookie_provider:
+        Callable returning the ``.ROBLOSECURITY`` value, or None. Downloads of
+        private/experience assets need it.
+    place_id:
+        Fixed ``Roblox-Place-Id`` to send; by default the place the player last
+        joined is read from Roblox's logs on every pass.
+    """
+
+    def __init__(self, config_manager, cookie_provider=None, *, place_id=None):
+        self.config_manager = config_manager
+        self._cookie_provider = cookie_provider
+        self._place_override = place_id
+        self._active_place: int | None = None
+        # Successful downloads, keyed by (asset id, ktx2, place).
+        self._orig_cache: dict[tuple[int, bool, int | None], bytes] = {}
+        # Downloads that failed during the current pass (retried next pass, since
+        # the place or login may have changed by then).
+        self._failed_this_pass: set[tuple[int, bool, int | None]] = set()
+        self._repl_cache: dict[str, bytes | None] = {}
+        self._ktx2_conversions: dict[str, bytes | None] = {}
+        # Per-store index metadata carried between passes (incremental rebuild).
+        self._index_meta: dict[str, dict] = {}
+
+    # -- cache store discovery ------------------------------------------- #
+
+    @staticmethod
+    def storage_targets() -> list[Path]:
+        """Return existing rbx-storage DBs (standard and Microsoft-Store/GDK)."""
+        targets: list[Path] = []
+        for path in (STORAGE_DB, STORAGE_DB_GDK):
+            try:
+                if Path(path).is_file():
+                    targets.append(Path(path))
+            except OSError:
+                continue
+        return targets
+
+    # -- networking ------------------------------------------------------ #
+
+    def _cookie(self) -> str | None:
+        if self._cookie_provider is None:
+            return None
+        try:
+            return self._cookie_provider()
+        except Exception:
+            return None
+
+    @property
+    def place_id(self) -> int | None:
+        return self._place_override or self._active_place
+
+    def _http_get(self, url: str, *, with_place: bool = True) -> tuple[bytes | None, int]:
+        import requests
+
+        headers = {'User-Agent': 'Roblox/WinInet'}
+        cookie = self._cookie()
+        if cookie:
+            headers['Cookie'] = f'.ROBLOSECURITY={cookie}'
+        if with_place and self.place_id:
+            headers['Roblox-Place-Id'] = str(self.place_id)
+        try:
+            sess = requests.Session()
+            sess.trust_env = False  # never route this through the dead proxy
+            sess.proxies = {}
+            resp = sess.get(url, headers=headers, timeout=30, allow_redirects=True)
+            if resp.status_code == 200:
+                return resp.content, 200
+            return None, resp.status_code
+        except Exception as exc:
+            log_buffer.log('Cache', f'Asset fetch error for {url}: {type(exc).__name__}: {exc}')
+            return None, -1
+
+    def _fetch_asset(self, asset_id: int, *, ktx2: bool) -> bytes | None:
+        key = (asset_id, ktx2, self.place_id)
+        cached = self._orig_cache.get(key)
+        if cached is not None:
+            return cached
+        if key in self._failed_this_pass:
+            return None
+        url = _ASSET_URL.format(id=asset_id)
+        if ktx2:
+            url += '&contentRepresentationPriorityList=' + _KTX2_PRIORITY_LIST
+        data, _status = self._http_get(url)
+        if data is None:
+            self._failed_this_pass.add(key)
+            return None
+        self._orig_cache[key] = data
+        return data
+
+    def _original_candidate_bodies(self, asset_id: int) -> list[bytes]:
+        """Return every representation of the asset Roblox might have cached.
+
+        Images are cached either as the raw file (PNG/WebP) or as transcoded
+        KTX2 mip packs, so both forms are fetched; the KTX2 one is used through
+        its ``contentHash`` rather than its bytes.
+        """
+        bodies: list[bytes] = []
+        seen: set[tuple[str, int]] = set()
+
+        def _add(data: bytes | None) -> None:
+            if not data:
+                return
+            fp = fingerprint(data)
+            if fp not in seen:
+                seen.add(fp)
+                bodies.append(data)
+
+        plain = self._fetch_asset(asset_id, ktx2=False)
+        _add(plain)
+        if plain is not None and _looks_like_image(plain):
+            _add(self._fetch_asset(asset_id, ktx2=True))
+        return bodies
+
+    def _replacement_bytes(self, mode: str, value) -> bytes | None:
+        if mode == 'id':
+            data = self._fetch_asset(int(value), ktx2=False)
+            if data is None:
+                data = self._predownloaded(int(value))
+            return data
+        cache_key = f'{mode}:{value}'
+        if cache_key in self._repl_cache:
+            return self._repl_cache[cache_key]
+        data: bytes | None = None
+        if mode == 'cdn':
+            data, _ = self._http_get(str(value), with_place=False)
+        elif mode == 'local':
+            try:
+                data = Path(value).read_bytes()
+            except OSError as exc:
+                log_buffer.log('Cache', f'Local replacement unreadable {value}: {exc}')
+                data = None
+        # Cache even a failure so an unreadable local path or a dead CDN url is
+        # fetched and logged once, not once per asset id that shares it.
+        self._repl_cache[cache_key] = data
+        return data
+
+    @staticmethod
+    def _predownloaded(asset_id: int) -> bytes | None:
+        """A private replacement asset Fleasion's proxy pre-downloaded earlier.
+
+        Replacement uploads are often private to their author's game, so they
+        cannot be fetched from another place; the old proxy path cached them.
+        """
+        for suffix in ('.dat', '.bin'):
+            path = APP_CACHE_DIR / 'predownloaded' / f'{asset_id}{suffix}'
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if data:
+                return data
+        return None
+
+    def _body_for_target(self, target_body: bytes, mode: str, replacement: bytes | None):
+        """Return (new body, problem) for one matched cache entry."""
+        if mode == 'remove':
+            body, kind = _blank_for_body(target_body)
+            return body, (None if body is not None else f'cannot blank this asset ({kind})')
+        assert replacement is not None
+        if target_body[:12] == KTX2_MAGIC and _looks_like_image(replacement):
+            key = fingerprint(replacement)[0]
+            if key not in self._ktx2_conversions:
+                self._ktx2_conversions[key] = _image_to_ktx2(replacement)
+            converted = self._ktx2_conversions[key]
+            if converted is None:
+                return None, 'replacement image could not be converted to KTX2'
+            return converted, None
+        return replacement, None
+
+    # -- rule gathering -------------------------------------------------- #
+
+    def _concrete_jobs(self):
+        """Flatten enabled rules into jobs.
+
+        Returns ``(jobs, skipped, strip_texture_packs)``: jobs are
+        (original_id, mode, value) for real asset ids, skipped are (key, reason)
+        for selectors this path cannot resolve, and the flag says whether an
+        enabled rule removes every TexturePack.
+        """
+        replacements, removals, cdn, local = self.config_manager.get_all_replacements()
+        jobs: list[tuple[int, str, object]] = []
+        skipped: list[tuple[object, str]] = []
+        strip_texture_packs = False
+
+        def _is_concrete(key) -> bool:
+            return isinstance(key, int) and key > _RESERVED_ASSET_TYPE_ID_MAX
+
+        for key, target in replacements.items():
+            if _is_concrete(key):
+                jobs.append((key, 'id', int(target)))
+            else:
+                skipped.append((key, 'type/slot selector'))
+        for key, url in cdn.items():
+            if _is_concrete(key):
+                jobs.append((key, 'cdn', url))
+            else:
+                skipped.append((key, 'type/slot selector'))
+        for key, path in local.items():
+            if _is_concrete(key):
+                jobs.append((key, 'local', path))
+            else:
+                skipped.append((key, 'type/slot selector'))
+        for key in removals:
+            if _is_concrete(key):
+                jobs.append((key, 'remove', None))
+            elif key in _TEXTUREPACK_KEYS:
+                strip_texture_packs = True
+            else:
+                skipped.append((key, 'type/slot selector removal'))
+        return jobs, skipped, strip_texture_packs
+
+    # -- apply ------------------------------------------------------------ #
+
+    def apply(self) -> ApplyReport:
+        """Apply all enabled rules to every available cache store."""
+        report = ApplyReport()
+        jobs, skipped, strip_texture_packs = self._concrete_jobs()
+        report.skipped.extend(skipped)
+        if not jobs and not strip_texture_packs:
+            return report
+
+        self._active_place = detect_current_place_id()
+        self._failed_this_pass = set()
+        report.place_id = self.place_id
+
+        targets = self.storage_targets()
+        if not targets:
+            for orig, _mode, _value in jobs:
+                report.failed.append((orig, 'no rbx-storage cache found'))
+            return report
+
+        stores: list[RbxStorage] = []
+        for path in targets:
+            store = RbxStorage(path)
+            store.open()
+            if not store.has_files_table():
+                # Roblox has not created its cache yet (fresh launch)
+                store.close()
+                continue
+            key = str(store.db_path)
+            self._index_meta[key] = store.build_index(self._index_meta.get(key))
+            stores.append(store)
+        if not stores:
+            for orig, _mode, _value in jobs:
+                report.unmatched.append(orig)
+            return report
+        try:
+            for orig_id, mode, value in jobs:
+                try:
+                    self._apply_one(orig_id, mode, value, stores, report)
+                except Exception as exc:
+                    report.failed.append((orig_id, f'{type(exc).__name__}: {exc}'))
+            if strip_texture_packs:
+                for store in stores:
+                    try:
+                        report.texturepack_maps_stripped += self._strip_texture_packs(store)
+                    except Exception as exc:
+                        report.failed.append(
+                            (_TEXTUREPACK_TYPE_ID, f'TexturePack strip: {type(exc).__name__}: {exc}')
+                        )
+        finally:
+            for store in stores:
+                store.close()
+
+        log_buffer.log('Cache', f'Cache apply: {report.summary()}')
+        return report
+
+    def _locate(self, store: RbxStorage, candidates: list[bytes]) -> list[str]:
+        """Find the cache entries holding an asset, strongest method first."""
+        for candidate in candidates:
+            entry_id = store.find_entry_for_body(candidate)
+            if entry_id is not None:
+                return [entry_id]
+        for candidate in candidates:
+            if candidate[:12] == KTX2_MAGIC:
+                content_hash = ktx2_kvd(candidate).get('contentHash')
+                if content_hash:
+                    ids = store.find_ktx2_by_content_hash(content_hash)
+                    if ids:
+                        return ids
+        for candidate in candidates:
+            entry_id = store.find_similar_mesh(candidate)
+            if entry_id is not None:
+                return [entry_id]
+        for candidate in candidates:
+            # Re-processed meshes (rebuilt LODs) only share their vertices
+            ids = store.find_meshes_by_geometry(candidate)
+            if ids:
+                return ids
+        return []
+
+    def _apply_one(self, orig_id, mode, value, stores, report: ApplyReport) -> None:
+        candidates = self._original_candidate_bodies(orig_id)
+        if not candidates:
+            report.failed.append((orig_id, 'could not download original (private to another place?)'))
+            return
+        replacement: bytes | None = None
+        if mode != 'remove':
+            replacement = self._replacement_bytes(mode, value)
+            if replacement is None:
+                report.failed.append((orig_id, f'could not resolve replacement ({mode})'))
+                return
+
+        written = 0
+        for store in stores:
+            for entry_id in self._locate(store, candidates):
+                blob = store.read_blob(entry_id)
+                entry = parse_rbxh(blob) if blob else None
+                if entry is None:
+                    continue
+                body, problem = self._body_for_target(entry.body, mode, replacement)
+                if body is None:
+                    report.failed.append((orig_id, problem or 'no body'))
+                    return
+                if store.replace_entry_body(entry_id, body):
+                    written += 1
+        if written:
+            report.applied.append(orig_id)
+            report.entries_written += written
+        else:
+            # Not in the cache (yet): the game has not loaded this asset.
+            report.unmatched.append(orig_id)
+
+    def _strip_texture_packs(self, store: RbxStorage) -> int:
+        """Make every cached TexturePack slot fail to load ("remove TexturePack").
+
+        The proxy used to drop TexturePack assets from the client's batch
+        request, so their surfaces fell back to plain materials. The cache does
+        the same when a slot texture's body is not an image: Roblox logs the
+        load as failed and does not download it again. Slot textures are found
+        through the redirects Roblox cached for asset type 63; each redirect's
+        content resolves to the KTX2 ``contentHash`` shared by every cached mip
+        pack of that texture.
+        """
+        urls = store.redirect_urls_for_asset_type(_TEXTUREPACK_TYPE_ID)
+        hashes = self._texturepack_content_hashes(urls)
+        broken = 0
+        for content_hash in hashes:
+            for id_hex in store.find_ktx2_by_content_hash(content_hash):
+                if store.replace_entry_body(id_hex, _REMOVED_TEXTURE):
+                    broken += 1
+        return broken
+
+    def _texturepack_content_hashes(self, urls: dict[str, str]) -> set[str]:
+        """Map TexturePack CDN hashes to KTX2 contentHashes, remembering them.
+
+        The redirect URLs are signed and expire after about two days, so each
+        resolution is stored on disk and reused for later passes.
+        """
+        known = self._load_pack_hash_map()
+        changed = False
+        for cdn_hash, url in urls.items():
+            if cdn_hash in known:
+                continue
+            data, status = self._http_get(url, with_place=False)
+            if data is None:
+                if status in (403, 404, 410):
+                    # Expired link: Roblox caches a fresh one on the next load
+                    continue
+                continue
+            body = _decompress_cdn_body(data)
+            known[cdn_hash] = (
+                ktx2_kvd(body).get('contentHash', '') if body[:12] == KTX2_MAGIC else ''
+            )
+            changed = True
+        if changed:
+            self._save_pack_hash_map(known)
+        return {known[h] for h in urls if known.get(h)}
+
+    @staticmethod
+    def _load_pack_hash_map() -> dict[str, str]:
+        try:
+            data = json.loads(_PACK_HASH_MAP.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _save_pack_hash_map(known: dict[str, str]) -> None:
+        try:
+            _PACK_HASH_MAP.parent.mkdir(parents=True, exist_ok=True)
+            _PACK_HASH_MAP.write_text(json.dumps(known, indent=0, sort_keys=True), encoding='utf-8')
+        except OSError as exc:
+            log_buffer.log('Cache', f'Could not save TexturePack hash map: {exc}')
