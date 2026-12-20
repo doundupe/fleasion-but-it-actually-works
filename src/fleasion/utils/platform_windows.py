@@ -6,6 +6,7 @@ import hashlib
 import locale
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -2000,6 +2001,17 @@ def _resolve_roblox_player_exe_for_launch() -> Optional[Path]:
         f'Program Files Roblox\\Versions scan: found {len(pf_candidates)} player executable(s) '
         f'under {pf_versions}'
     )
+
+    # 0) The custom Roblox path from Settings wins over every scan
+    try:
+        from .roblox_launchers import custom_roblox_dirs
+
+        custom_dirs = custom_roblox_dirs()
+    except Exception as exc:
+        custom_dirs = []
+        diagnostics.append(f'custom Roblox path: unavailable ({exc})')
+    for custom_dir in custom_dirs:
+        _add(custom_dir / ROBLOX_PROCESS, 400, 'custom Roblox path setting')
 
     # 5) Previously discovered install directories. These are validated when
     # loaded and are especially useful for non-standard/bootstrapper installs.

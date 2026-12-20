@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, cast
 
 from .paths import CONFIG_DIR, ROBLOX_PROCESS, ROBLOX_STUDIO_PROCESS
 
@@ -94,20 +94,36 @@ def is_roblox_studio_resource_dir(path: Path) -> bool:
         return False
 
 
-def load_saved_roblox_dirs() -> list[Path]:
-    """Load previously discovered Roblox directories from disk."""
-    if not ROBLOX_DIRS_FILE.exists():
-        return []
+def configured_roblox_dirs() -> list[Path]:
+    """Installs from the custom Roblox path setting and from custom launchers.
+
+    Bloxstrap, its forks and the WEAO web launcher keep Roblox in their own
+    folders, which the standard scans miss.
+    """
+    from .roblox_launchers import custom_roblox_dirs, launcher_install_dirs
 
     try:
-        with ROBLOX_DIRS_FILE.open('r', encoding='utf-8') as f:
-            payload = json.load(f)
-    except json.JSONDecodeError, OSError:
+        return [*custom_roblox_dirs(), *launcher_install_dirs()]
+    except OSError:
         return []
 
-    raw_dirs = payload.get('roblox_dirs', []) if isinstance(payload, dict) else []
-    if not isinstance(raw_dirs, list):
-        return []
+
+def load_saved_roblox_dirs() -> list[Path]:
+    """Load the configured and previously discovered Roblox directories."""
+    raw_dirs: list[str] = [str(path) for path in configured_roblox_dirs()]
+    if ROBLOX_DIRS_FILE.exists():
+        try:
+            with ROBLOX_DIRS_FILE.open('r', encoding='utf-8') as f:
+                payload = json.load(f)
+        except json.JSONDecodeError, OSError:
+            payload = {}
+        saved: object = (
+            cast('dict[str, object]', payload).get('roblox_dirs', [])
+            if isinstance(payload, dict)
+            else []
+        )
+        if isinstance(saved, list):
+            raw_dirs.extend(item for item in cast('list[object]', saved) if isinstance(item, str))
 
     loaded: list[Path] = []
     seen: set[str] = set()

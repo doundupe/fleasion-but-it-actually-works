@@ -37,6 +37,7 @@ from ..utils.roblox_dirs import (
     load_saved_roblox_dirs,
     save_saved_roblox_dirs,
 )
+from ..utils.roblox_launchers import is_launcher_install_dir
 from ..utils.threading import run_in_thread
 from .fflag_manager import FastFlagManager, client_settings_paths_for_resource_dir
 from .font_utils import (
@@ -566,7 +567,13 @@ class ModificationManager(QObject):
                         f'Skipping read-only guard for invalid target path {target!r}: {exc}',
                     )
 
-            if isinstance(data, dict) and data.get('fast_flags_enabled'):
+            # A launcher overwrites its Roblox copy's settings on every launch;
+            # a read-only file there would make that launch fail
+            if (
+                isinstance(data, dict)
+                and data.get('fast_flags_enabled')
+                and not is_launcher_install_dir(roblox_dir)
+            ):
                 for settings_path in client_settings_paths_for_resource_dir(roblox_dir):
                     _add(settings_path)
 
@@ -1497,6 +1504,13 @@ class ModificationManager(QObject):
             if updated:
                 self._protect_managed_files_locked()
             return updated
+
+    def reassert_launcher_fast_flags(self) -> list[str]:
+        """Put Fleasion's flags back into launcher stores a launcher rewrote."""
+        if not self._data.get('fast_flags_enabled') or not self._data.get('fast_flags'):
+            return []
+        with self._fs_lock:
+            return self.fflag_manager.reassert_launcher_flags(self._data['fast_flags'])
 
     def refresh_roblox_dirs(self, *, reapply_if_changed: bool = False) -> bool:
         """Re-discover Roblox directories (e.g. after an update)."""

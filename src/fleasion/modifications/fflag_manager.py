@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from ..utils import format_count, log_buffer
+from ..utils.roblox_launchers import LauncherFlagSync
 from .stash_paths import resource_stash_dir
 
 # Preset flag name mapping (mirrors Fishstrap PresetFlags)
@@ -278,7 +279,31 @@ class FastFlagManager:
         if failed:
             message += f'; skipped {format_count(failed, "Roblox dir")} due to permission errors'
         log_buffer.log('FastFlags', message)
+        self.sync_launchers(flags)
         return failed_dirs
+
+    def sync_launchers(self, flags: dict[str, str]) -> list[str]:
+        """Put *flags* in each custom launcher's own FastFlag store.
+
+        Bloxstrap-style launchers and the WEAO web launcher rewrite Roblox's
+        ClientAppSettings.json from their store on every launch, so a flag
+        only sticks there. Empty *flags* takes Fleasion's flags back out.
+        """
+        try:
+            changed = LauncherFlagSync().sync(flags)
+        except Exception as exc:
+            log_buffer.log('FastFlags', f'Could not update custom launcher FastFlags: {exc}')
+            return []
+        if changed:
+            action = (
+                'Merged Fleasion FastFlags into' if flags else 'Removed Fleasion FastFlags from'
+            )
+            log_buffer.log('FastFlags', f'{action} {", ".join(changed)}')
+        return changed
+
+    def reassert_launcher_flags(self, settings: dict) -> list[str]:
+        """Re-merge Fleasion's flags after a launcher rewrote its store."""
+        return self.sync_launchers(self.build_json(settings))
 
     def reassert_macos_bootstrapper_flags(self, settings: dict) -> int:
         """Merge Fleasion flags into settings rewritten just before a macOS launch.
@@ -412,6 +437,7 @@ class FastFlagManager:
                         f'Failed restoring Sober config {sober_config}: {exc}',
                     )
 
+        self.sync_launchers({})
         message = 'Restored ClientAppSettings.json'
         if failed:
             message += f' in {format_count(restored, "Roblox dir")}; skipped {format_count(failed, "Roblox dir")} due to permission errors'

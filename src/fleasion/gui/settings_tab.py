@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -145,6 +146,8 @@ class SettingsTab(QWidget):
         if sys.platform.startswith('linux'):
             self._container_layout.addWidget(self._build_linux_client_section())
         self._container_layout.addWidget(self._build_proxy_section())
+        if sys.platform == 'win32':
+            self._container_layout.addWidget(self._build_roblox_install_section())
         self._container_layout.addWidget(self._build_convenience_section())
         if sys.platform == 'darwin':
             self._container_layout.addWidget(self._build_macos_auth_section())
@@ -466,6 +469,95 @@ class SettingsTab(QWidget):
         return section
 
     # Startup
+
+    def _build_roblox_install_section(self) -> CollapsibleSection:
+        from ..utils.roblox_launchers import describe_launchers, find_launchers
+
+        section = CollapsibleSection(tr('settings.roblox_install.section'), expanded=True)
+
+        launchers = [launcher.name for launcher in find_launchers(scan_installs=False)]
+        self._launchers_label = QLabel(
+            tr(
+                'settings.roblox_install.launchers',
+                value0=', '.join(launchers) or tr('settings.roblox_install.no_launchers'),
+            )
+        )
+        self._launchers_label.setToolTip(describe_launchers(find_launchers()))
+        self._launchers_label.setWordWrap(True)
+        section.add_widget(self._launchers_label)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(QLabel(tr('settings.roblox_install.path_label')))
+        self._roblox_path_edit = QLineEdit(self._config.custom_roblox_path)
+        self._roblox_path_edit.setPlaceholderText(tr('settings.roblox_install.auto_detect'))
+        self._roblox_path_edit.setToolTip(tr('settings.roblox_install.path_tooltip'))
+        self._roblox_path_edit.editingFinished.connect(
+            lambda: self._set_custom_roblox_path(self._roblox_path_edit.text())
+        )
+        row.addWidget(self._roblox_path_edit, 1)
+        browse = QPushButton(tr('settings.roblox_install.browse'))
+        browse.clicked.connect(self._browse_custom_roblox_path)
+        row.addWidget(browse)
+        reset = QPushButton(tr('settings.roblox_install.auto_detect'))
+        reset.clicked.connect(lambda: self._set_custom_roblox_path(''))
+        row.addWidget(reset)
+        row_widget = QWidget()
+        row_widget.setLayout(row)
+        section.add_widget(row_widget)
+
+        self._roblox_path_status = QLabel('')
+        self._roblox_path_status.setWordWrap(True)
+        section.add_widget(self._roblox_path_status)
+        self._show_custom_roblox_path_status(self._config.custom_roblox_path)
+        return section
+
+    def _browse_custom_roblox_path(self) -> None:
+        from ..utils.paths import ROBLOX_PROCESS
+
+        start = self._config.custom_roblox_path or str(Path.home())
+        # A file-name pattern, not visible text
+        exe_filter = f'{ROBLOX_PROCESS} ({ROBLOX_PROCESS});;*.exe (*.exe)'
+        path, _filter = QFileDialog.getOpenFileName(
+            self,
+            tr('settings.roblox_install.browse_title'),
+            start,
+            exe_filter,
+        )
+        if path:
+            self._set_custom_roblox_path(path)
+
+    def _show_custom_roblox_path_status(self, raw: str) -> bool:
+        """Describe what *raw* points at; return whether it holds a Roblox install."""
+        from ..utils.roblox_launchers import resolve_roblox_path
+
+        if not raw.strip():
+            self._roblox_path_status.setText(tr('settings.roblox_install.status_auto'))
+            self._roblox_path_status.setStyleSheet('color: #888;')
+            return True
+        found = resolve_roblox_path(raw)
+        if not found:
+            self._roblox_path_status.setText(tr('settings.roblox_install.status_missing'))
+            self._roblox_path_status.setStyleSheet('color: #e06c6c;')
+            return False
+        self._roblox_path_status.setText(
+            tr('settings.roblox_install.status_using', value0=str(found[0]))
+        )
+        self._roblox_path_status.setStyleSheet('color: #888;')
+        return True
+
+    def _set_custom_roblox_path(self, raw: str) -> None:
+        raw = raw.strip().strip('"')
+        self._roblox_path_edit.setText(raw)
+        if not self._show_custom_roblox_path_status(raw):
+            return  # Keep the last working path until this one is fixed
+        if raw == self._config.custom_roblox_path:
+            return
+        self._config.custom_roblox_path = raw
+        mod_manager = getattr(self._tray, 'mod_manager', None) if self._tray else None
+        if mod_manager is not None:
+            # Put Fleasion's modifications and FastFlags into the new install
+            run_in_thread(mod_manager.refresh_roblox_dirs)(reapply_if_changed=True)
 
     def _build_convenience_section(self) -> CollapsibleSection:
         section = CollapsibleSection(tr('settings.convenience.section'), expanded=True)

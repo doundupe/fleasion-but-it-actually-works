@@ -48,9 +48,7 @@ def _cross_thread_socket_wakeup_failure(
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Fail fast when selected async/thread tests would deadlock in a sandbox."""
-    guarded_items = [
-        item for item in items if item.get_closest_marker(_THREADED_ASYNCIO_MARKER)
-    ]
+    guarded_items = [item for item in items if item.get_closest_marker(_THREADED_ASYNCIO_MARKER)]
     if not guarded_items:
         return
 
@@ -90,3 +88,20 @@ def _isolate_roblox_login_store(tmp_path, monkeypatch):
                 continue
         if hasattr(module, 'ROBLOX_COOKIES_PATH'):
             monkeypatch.setattr(module, 'ROBLOX_COOKIES_PATH', fake)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_roblox_launchers(tmp_path, monkeypatch):
+    """Keep tests away from the developer's real custom launchers.
+
+    Writing FastFlags also merges them into Bloxstrap-style launchers' and the
+    WEAO web launcher's own settings, and Roblox folder discovery reads the
+    custom Roblox path from settings.json. Tests see no launchers and no
+    custom path unless they set them up themselves.
+    """
+    from fleasion.utils import roblox_launchers
+
+    monkeypatch.setattr(roblox_launchers, 'LEDGER_FILE', tmp_path / 'launcher_fflags.json')
+    monkeypatch.setattr(roblox_launchers, 'CONFIG_FILE', tmp_path / 'isolated-settings.json')
+    monkeypatch.setattr(roblox_launchers, 'LOCAL_APPDATA', tmp_path / 'isolated-localappdata')
+    monkeypatch.setattr(roblox_launchers, 'roaming_appdata', lambda: tmp_path / 'isolated-roaming')

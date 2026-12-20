@@ -3429,8 +3429,33 @@ class RobloxExitMonitor(QObject):
         finally:
             self._status_lock.release()
 
+    def _reassert_launcher_fast_flags(self) -> None:
+        """Re-merge Fleasion's FastFlags when a custom launcher rewrote its own store."""
+        if sys.platform != 'win32' or self._mod_manager is None:
+            return
+        now = time.monotonic()
+        if now - getattr(self, '_launcher_store_checked_at', -60.0) < 5.0:
+            return
+        self._launcher_store_checked_at = now
+        from .utils.roblox_launchers import LauncherFlagSync
+
+        try:
+            signature = LauncherFlagSync().store_signature()
+        except OSError:
+            return
+        if signature == getattr(self, '_launcher_store_signature', None):
+            return
+        self._launcher_store_signature = signature
+        try:
+            if self._mod_manager.reassert_launcher_fast_flags():
+                # Our own write changed the stores; don't treat it as a rewrite
+                self._launcher_store_signature = LauncherFlagSync().store_signature()
+        except Exception as exc:
+            log_buffer.log('FastFlags', f'Could not re-check custom launcher FastFlags: {exc}')
+
     def _check_roblox_status_locked(self):
         """Check if Roblox has exited and trigger cache deletion if needed."""
+        self._reassert_launcher_fast_flags()
         is_running = is_roblox_running()
         player_status_observed_at = time.monotonic()
         intentional_player_exit = False
@@ -4540,7 +4565,7 @@ def main():
         try:
             if cache_replacement_service is not None:
                 cache_replacement_service.stop()
-        except (NameError, AttributeError):
+        except NameError, AttributeError:
             pass
         mod_manager.restore_all()
 
@@ -4599,6 +4624,13 @@ def main():
     elif config_manager.uses_cache_injection:
         state = 'on' if config_manager.proxy_features_enabled else 'off'
         log_buffer.log('Proxy', f'Proxy features {state}: replacements go through the cache')
+        from .utils.roblox_launchers import custom_roblox_path, describe_launchers, find_launchers
+
+        log_buffer.log(
+            'Launchers', f'Custom Roblox launchers: {describe_launchers(find_launchers())}'
+        )
+        if custom_path := custom_roblox_path():
+            log_buffer.log('Launchers', f'Custom Roblox path from settings: {custom_path}')
     elif not config_manager.legacy_proxy_enabled:
         log_buffer.log('Proxy', 'Proxy features disabled in settings: proxy not started')
     elif sys.platform == 'darwin':

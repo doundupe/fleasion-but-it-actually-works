@@ -959,6 +959,17 @@ class ConfigManager:
         self._save_settings()
 
     @property
+    def custom_roblox_path(self) -> str:
+        """Roblox exe or folder the user pointed Fleasion at, or '' to auto-detect."""
+        value = self.settings.get('custom_roblox_path', '')
+        return value.strip() if isinstance(value, str) else ''
+
+    @custom_roblox_path.setter
+    def custom_roblox_path(self, value: str):
+        self.settings['custom_roblox_path'] = str(value or '').strip().strip('"')
+        self._save_settings()
+
+    @property
     def custom_fflags_enabled(self) -> bool:
         """Whether remote ClientSettings responses should receive custom overrides."""
         return bool(self.settings.get('custom_fflags_enabled', False))
