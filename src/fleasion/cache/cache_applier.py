@@ -45,8 +45,10 @@ from ..utils.roblox_auth import is_roblox_url
 from .applied_ledger import AppliedLedger
 from .asset_rows import KIND_HEADS, RAW, AssetRowFinder
 from .audio_volume import DEFAULT_VOLUME, change_volume, looks_like_audio
+from .index_store import IndexStore
 from .rbx_cache_key import TEXTURE_PACK_TYPE_ID, content_entry_id
 from .rbx_storage import KTX2_MAGIC, RbxStorage, fingerprint, ktx2_kvd, parse_rbxh
+from .replacement_store import ReplacementStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -89,6 +91,10 @@ _PACK_HASH_MAP = APP_CACHE_DIR / 'texturepack_hashes.json'
 _KNOWN_PACKS = 'known_texturepacks.txt'
 # Cache entries each replaced asset is loaded from
 _ASSET_ROWS = APP_CACHE_DIR / 'asset_rows.json'
+# What every cache entry holds, so a restart does not read the whole cache
+_INDEX_DIR = APP_CACHE_DIR / 'index'
+# Downloaded replacement bodies, so a restart does not wait for them again
+_REPLACEMENTS_DIR = APP_CACHE_DIR / 'replacements'
 # Overwritten entries and their original bodies, for undoing disabled rules
 _LEDGER_DIR = APP_CACHE_DIR / 'applied'
 _TEXTUREPACK_RULE = 'texturepack:remove'
@@ -345,10 +351,15 @@ class CacheApplier:
         # Downloads that failed during the current pass (retried next pass, since
         # the place or login may have changed by then).
         self._failed_this_pass: set[tuple[int, bool, int | None]] = set()
-        self._repl_cache: dict[str, bytes | None] = {}
+        self._repl_cache: dict[str, bytes] = {}
+        # Replacements that failed during the current pass, and those ever logged
+        self._repl_failed: set[str] = set()
+        self._unreadable_logged: set[str] = set()
+        self._downloads = ReplacementStore(_REPLACEMENTS_DIR)
         self._ktx2_conversions: dict[str, bytes | None] = {}
         # Per-store index metadata carried between passes (incremental rebuild).
         self._index_meta: dict[str, dict] = {}
+        self._index_store = IndexStore(_INDEX_DIR)
         self._ledger = AppliedLedger(_LEDGER_DIR)
         # Last logged diagnostics, so each pass only logs what changed
         self._strip_note = ''
@@ -487,27 +498,46 @@ class CacheApplier:
         return bodies
 
     def _replacement_bytes(self, mode: str, value) -> bytes | None:
+        cache_key = f'{mode}:{value}'
+        cached = self._repl_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        # One try per pass, not one per asset id that shares it; the next pass
+        # tries again, as the connection or the file may be back by then
+        if cache_key in self._repl_failed:
+            return None
+        if mode == 'local':
+            data = self._read_local(str(value))
+        else:
+            data = self._downloads.load(cache_key)
+            if data is None:
+                data = self._download_replacement(mode, value)
+                if data:
+                    self._downloads.save(cache_key, data)
+                else:
+                    data = self._downloads.load(cache_key, any_age=True)
+        if data is None:
+            self._repl_failed.add(cache_key)
+        else:
+            self._repl_cache[cache_key] = data
+        return data
+
+    def _download_replacement(self, mode: str, value) -> bytes | None:
         if mode == 'id':
             data = self._fetch_asset(int(value), ktx2=False)
-            if data is None:
-                data = self._predownloaded(int(value))
-            return data
-        cache_key = f'{mode}:{value}'
-        if cache_key in self._repl_cache:
-            return self._repl_cache[cache_key]
-        data: bytes | None = None
+            return data if data is not None else self._predownloaded(int(value))
         if mode == 'cdn':
-            data, _ = self._http_get(str(value), with_place=False)
-        elif mode == 'local':
-            try:
-                data = Path(value).read_bytes()
-            except OSError as exc:
-                log_buffer.log('Cache', f'Local replacement unreadable {value}: {exc}')
-                data = None
-        # Cache even a failure so an unreadable local path or a dead CDN url is
-        # fetched and logged once, not once per asset id that shares it.
-        self._repl_cache[cache_key] = data
-        return data
+            return self._http_get(str(value), with_place=False)[0]
+        return None
+
+    def _read_local(self, path: str) -> bytes | None:
+        try:
+            return Path(path).read_bytes()
+        except OSError as exc:
+            if path not in self._unreadable_logged:
+                self._unreadable_logged.add(path)
+                log_buffer.log('Cache', f'Local replacement unreadable {path}: {exc}')
+            return None
 
     @staticmethod
     def _predownloaded(asset_id: int) -> bytes | None:
@@ -616,15 +646,7 @@ class CacheApplier:
                 report.failed.append((orig, 'no rbx-storage cache found'))
             return report
 
-        stores: list[RbxStorage] = []
-        for path in targets:
-            store = RbxStorage(path)
-            store.open()
-            if not store.has_files_table():
-                # Roblox has not created its cache yet (fresh launch)
-                store.close()
-                continue
-            stores.append(store)
+        stores = self._open_stores(targets)
         if not stores:
             for orig, _mode, _value in jobs:
                 report.unmatched.append(orig)
@@ -638,6 +660,7 @@ class CacheApplier:
 
             self._active_place = detect_current_place_id()
             self._failed_this_pass = set()
+            self._repl_failed = set()
             report.place_id = self.place_id
             # Entries known by name come first: they need no index, and the game may
             # be about to load them
@@ -648,10 +671,11 @@ class CacheApplier:
                 report.interrupted = True
                 return report
             for store in stores:
-                key = str(store.db_path)
-                self._index_meta[key] = store.build_index(
-                    self._index_meta.get(key), self._should_stop
-                )
+                key = self._ledger.store_key(store.db_path)
+                if key not in self._index_meta:
+                    self._index_meta[key] = self._index_store.load(key)
+                self._index_meta[key] = store.build_index(self._index_meta[key], self._should_stop)
+                self._index_store.save(key, self._index_meta[key])
             if strip_texture_packs:
                 self._strip_all(stores, self._strip_related_packs, report)
             for orig_id, mode, value in jobs:
@@ -668,6 +692,40 @@ class CacheApplier:
             self._ledger.save()
             self._log_pass(report, idle=idle)
         return report
+
+    def undo_all(self) -> ApplyReport:
+        """Put back everything Fleasion wrote, for when it closes.
+
+        Nothing keeps the replacements up to date after that, so Roblox gets its
+        own assets back, just as it gets its own FastFlags back.
+        """
+        report = ApplyReport()
+        for key, meta in self._index_meta.items():
+            self._index_store.save(key, meta, force=True)
+        if self._ledger.is_empty():
+            return report
+        stores = self._open_stores(self.storage_targets())
+        try:
+            self._undo_disabled(stores, set(), report)
+        finally:
+            for store in stores:
+                store.close()
+            self._ledger.save()
+        self._log_pass(report, idle=True)
+        return report
+
+    @staticmethod
+    def _open_stores(targets: list[Path]) -> list[RbxStorage]:
+        stores: list[RbxStorage] = []
+        for path in targets:
+            store = RbxStorage(path)
+            store.open()
+            if store.has_files_table():
+                stores.append(store)
+            else:
+                # Roblox has not created its cache yet (fresh launch)
+                store.close()
+        return stores
 
     @staticmethod
     def _strip_all(
@@ -767,7 +825,9 @@ class CacheApplier:
         asked for the current ones, and those that are new are filled too.
         """
         self._place_jobs(jobs, stores, report)
-        changed = self._rows.look_up((orig for orig, _, _ in jobs), self._should_stop)
+        # There is nothing to put in the entries of a rule whose file is missing
+        usable = [job for job in jobs if job[1] != 'local' or Path(str(job[2])).is_file()]
+        changed = self._rows.look_up((orig for orig, _, _ in usable), self._should_stop)
         self._place_jobs([job for job in jobs if job[0] in changed], stores, report)
 
     def _place_jobs(
@@ -781,14 +841,18 @@ class CacheApplier:
                 self._placed.add(job[0])
             else:
                 pending.append(job)
+        # Rules can share one replacement, which only has to be downloaded once
+        wanted = {
+            f'{mode}:{value}': (mode, value) for _orig, mode, value in pending if mode != 'remove'
+        }
         with ThreadPoolExecutor(_DOWNLOAD_WORKERS) as pool:
             # Only fills the download cache the loop below reads from
             list(
                 pool.map(
-                    lambda job: None
-                    if job[1] == 'remove' or self._should_stop()
-                    else self._replacement_bytes(job[1], job[2]),
-                    pending,
+                    lambda source: (
+                        None if self._should_stop() else self._replacement_bytes(*source)
+                    ),
+                    wanted.values(),
                 )
             )
         for orig_id, mode, value in pending:

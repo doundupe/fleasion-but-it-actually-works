@@ -9,6 +9,9 @@ Re-applying is naturally idempotent and self-healing: :meth:`CacheApplier.apply`
 locates an entry by the *original* asset's fingerprint, so an entry that already
 holds the replacement is simply not matched again, while an entry Roblox has
 restored to the original is matched and re-swapped.
+
+Stopping the service puts Roblox's own assets back: with Fleasion closed nothing
+maintains the replacements, and they would show up in every game.
 """
 
 from __future__ import annotations
@@ -22,13 +25,16 @@ from .cache_applier import ApplyReport, CacheApplier
 
 # How often a running pass checks whether the rules changed under it
 _RULE_CHECK_SECONDS = 0.5
+# Tries to undo everything on closing, as Roblox can hold the cache for a moment
+_UNDO_TRIES = 4
+_UNDO_RETRY_SECONDS = 0.5
 
 
 class CacheReplacementService:
     """Apply replacements once, then re-apply when the cache changes.
 
     The service owns a worker thread. :meth:`start` applies immediately and then
-    watches the cache file(s); :meth:`stop` ends the thread. ``on_report`` is an
+    watches the cache file(s); :meth:`stop` undoes them and ends the thread. ``on_report`` is an
     optional callback invoked (on the worker thread) after each apply pass with
     the :class:`ApplyReport`.
     """
@@ -77,7 +83,8 @@ class CacheReplacementService:
             self._thread.start()
             log_buffer.log('Cache', 'Cache-replacement service started')
 
-    def stop(self, *, timeout: float = 5.0) -> None:
+    def stop(self, *, timeout: float = 15.0) -> None:
+        """Undo the replacements and end the worker thread."""
         with self._lock:
             thread = self._thread
             if thread is None:
@@ -85,6 +92,9 @@ class CacheReplacementService:
             self._stop.set()
             self._wake.set()
         thread.join(timeout=timeout)
+        if thread.is_alive():
+            log_buffer.log('Cache', 'Cache-replacement service is still finishing')
+            return
         with self._lock:
             self._thread = None
         log_buffer.log('Cache', 'Cache-replacement service stopped')
@@ -140,6 +150,17 @@ class CacheReplacementService:
 
     def _run(self) -> None:
         applier = CacheApplier(self._config_manager, self._cookie_provider)
+        self._keep_applied(applier)
+        for attempt in range(_UNDO_TRIES):
+            if attempt:
+                time.sleep(_UNDO_RETRY_SECONDS)
+            try:
+                if not applier.undo_all().restore_failed:
+                    break
+            except Exception as exc:
+                log_buffer.log('Cache', f'Undoing replacements failed: {type(exc).__name__}: {exc}')
+
+    def _keep_applied(self, applier: CacheApplier) -> None:
         last_sig: dict[str, tuple[float, int]] = {}
         last_rules = self._rules_signature()
         # Apply once at startup regardless of current cache state.

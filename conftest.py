@@ -68,6 +68,19 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_app_files(tmp_path, monkeypatch):
+    """Keep tests out of the developer's own Fleasion log and downloads."""
+    from fleasion.cache import cache_applier
+    from fleasion.utils import logging as app_logging
+
+    logs = tmp_path / 'isolated-logs'
+    monkeypatch.setattr(app_logging, 'LOGS_DIR', logs)
+    monkeypatch.setattr(app_logging, 'LOG_FILE', logs / 'fleasion.log')
+    monkeypatch.setattr(cache_applier, '_REPLACEMENTS_DIR', tmp_path / 'isolated-replacements')
+    monkeypatch.setattr(cache_applier, '_INDEX_DIR', tmp_path / 'isolated-index')
+
+
+@pytest.fixture(autouse=True)
 def _isolate_roblox_login_store(tmp_path, monkeypatch):
     """Keep tests from rewriting the developer's real Roblox login.
 

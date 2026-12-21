@@ -4690,6 +4690,8 @@ def main():
             config_manager, cookie_provider=_cache_cookie
         )
         cache_replacement_service.start()
+        # Undo while the app can still run threads; the exit hook covers other exits
+        app.aboutToQuit.connect(cache_replacement_service.stop)
         atexit.register(cache_replacement_service.stop)
     except Exception as exc:
         log_buffer.log('Cache', f'Cache-replacement service failed to start: {exc}')

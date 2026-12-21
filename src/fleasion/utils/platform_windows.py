@@ -1764,6 +1764,7 @@ def delete_cache() -> list[str]:
                 APP_CACHE_DIR / 'predownloaded',
                 APP_CACHE_DIR / 'texturepack_hashes.json',
                 APP_CACHE_DIR / 'asset_rows.json',
+                APP_CACHE_DIR / 'replacements',
             }
             if any(Path(db).exists() for db in (STORAGE_DB, STORAGE_DB_GDK)):
                 # Roblox's cache could not be deleted, so the record of what was
