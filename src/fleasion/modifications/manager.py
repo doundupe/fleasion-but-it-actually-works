@@ -442,6 +442,7 @@ class ModificationManager(QObject):
         # a background apply thread from writing to dst after the main thread
         # has already restored the original (Apply → Reset race condition).
         self._fs_lock = threading.Lock()
+        self._config_fast_flags_synced = False
         self._read_only_lock_enabled = bool(read_only_lock_enabled)
         self._read_only_state_file = READ_ONLY_STATE_FILE
         self._read_only_original_modes = self._load_read_only_original_modes()
@@ -1367,9 +1368,10 @@ class ModificationManager(QObject):
                             f'Restore failed for {entry.get("display_name", "?")}: {exc}',
                         )
 
-            if self._data.get('fast_flags_enabled'):
+            if self._data.get('fast_flags_enabled') or self._data.get('config_fast_flags_written'):
                 try:
                     self.fflag_manager.restore()
+                    self._data['config_fast_flags_written'] = False
                 except Exception as exc:
                     log_buffer.log('FastFlags', f'Restore failed: {exc}')
 
@@ -1390,11 +1392,11 @@ class ModificationManager(QObject):
             if entry.get('source_type') and entry.get('source_value'):
                 self._process_and_apply_entry(entry)
 
-        if self._data.get('fast_flags_enabled') and self._data.get('fast_flags'):
+        if self.fflag_manager.effective_flags(self._preset_fast_flags()):
             with self._fs_lock:
                 self._unlock_managed_files_locked()
                 try:
-                    failed_dirs = self.fflag_manager.write(self._data['fast_flags'])
+                    failed_dirs = self.fflag_manager.write(self._preset_fast_flags())
                     for roblox_dir in failed_dirs:
                         self._record_permission_denied_dir(roblox_dir)
                 finally:
@@ -1419,6 +1421,11 @@ class ModificationManager(QObject):
                 self._unlock_managed_files_locked()
                 try:
                     self.fflag_manager.restore()
+                    self._data['config_fast_flags_written'] = False
+                    # Enabled configs' FastFlags stay on without the presets
+                    if self.fflag_manager.config_flags:
+                        self.fflag_manager.write({})
+                        self._data['config_fast_flags_written'] = True
                 except Exception:
                     pass
                 finally:
@@ -1497,20 +1504,65 @@ class ModificationManager(QObject):
 
     def reassert_macos_bootstrapper_fast_flags(self) -> int:
         """Restore Fleasion's flags after a bootstrapper rewrites launch settings."""
-        if not self._data.get('fast_flags_enabled') or not self._data.get('fast_flags'):
+        settings = self._preset_fast_flags()
+        if not self.fflag_manager.effective_flags(settings):
             return 0
         with self._fs_lock:
-            updated = self.fflag_manager.reassert_macos_bootstrapper_flags(self._data['fast_flags'])
+            updated = self.fflag_manager.reassert_macos_bootstrapper_flags(settings)
             if updated:
                 self._protect_managed_files_locked()
             return updated
 
     def reassert_launcher_fast_flags(self) -> list[str]:
         """Put Fleasion's flags back into launcher stores a launcher rewrote."""
-        if not self._data.get('fast_flags_enabled') or not self._data.get('fast_flags'):
+        settings = self._preset_fast_flags()
+        if not self.fflag_manager.effective_flags(settings):
             return []
         with self._fs_lock:
-            return self.fflag_manager.reassert_launcher_flags(self._data['fast_flags'])
+            return self.fflag_manager.reassert_launcher_flags(settings)
+
+    def _preset_fast_flags(self) -> dict:
+        """The Modifications tab's FastFlag settings, or none while they are off."""
+        if not self._data.get('fast_flags_enabled'):
+            return {}
+        return self._data.get('fast_flags') or {}
+
+    def set_config_fast_flags(self, flags: dict[str, str]) -> bool:
+        """Apply the FastFlags carried by enabled replacer configs.
+
+        Returns whether ClientAppSettings.json was written or restored. With no
+        config flags and no Modifications presets left, the files Fleasion
+        wrote go back to what they were, but only if Fleasion wrote them.
+        """
+        flags = dict(flags)
+        if self._config_fast_flags_synced and flags == self.fflag_manager.config_flags:
+            return False
+        self._config_fast_flags_synced = True
+        self.fflag_manager.config_flags = flags
+        settings = self._preset_fast_flags()
+        changed = False
+        with self._fs_lock:
+            self._unlock_managed_files_locked()
+            try:
+                if self.fflag_manager.effective_flags(settings):
+                    failed_dirs = self.fflag_manager.write(settings)
+                    for roblox_dir in failed_dirs:
+                        self._record_permission_denied_dir(roblox_dir)
+                    self._data['config_fast_flags_written'] = True
+                    changed = True
+                elif self._data.get('config_fast_flags_written'):
+                    self.fflag_manager.restore()
+                    self._data['config_fast_flags_written'] = False
+                    changed = True
+            finally:
+                self._protect_managed_files_locked()
+        if changed:
+            self._save_json()
+            log_buffer.log(
+                'FastFlags',
+                f'Config FastFlags: {", ".join(f"{k}={v}" for k, v in flags.items()) or "none"}',
+            )
+        return changed
 
     def refresh_roblox_dirs(self, *, reapply_if_changed: bool = False) -> bool:
         """Re-discover Roblox directories (e.g. after an update)."""

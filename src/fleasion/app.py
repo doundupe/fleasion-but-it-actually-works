@@ -80,6 +80,10 @@ _single_instance_app: QApplication | None = None
 _single_instance_tray: SystemTray | None = None
 
 
+# How often enabled configs' FastFlags are checked
+_CONFIG_FLAG_SYNC_SECONDS = 2.0
+
+
 class RestartHandoffUncertain(RuntimeError):
     """The old process cannot safely reclaim state from a failed replacement."""
 
@@ -3453,8 +3457,22 @@ class RobloxExitMonitor(QObject):
         except Exception as exc:
             log_buffer.log('FastFlags', f'Could not re-check custom launcher FastFlags: {exc}')
 
+    def _sync_config_fast_flags(self) -> None:
+        """Write the FastFlags carried by enabled replacer configs."""
+        if self._mod_manager is None:
+            return
+        now = time.monotonic()
+        if now - getattr(self, '_config_flags_checked_at', -60.0) < _CONFIG_FLAG_SYNC_SECONDS:
+            return
+        self._config_flags_checked_at = now
+        try:
+            self._mod_manager.set_config_fast_flags(self.config_manager.get_enabled_fast_flags())
+        except Exception as exc:
+            log_buffer.log('FastFlags', f'Could not apply config FastFlags: {exc}')
+
     def _check_roblox_status_locked(self):
         """Check if Roblox has exited and trigger cache deletion if needed."""
+        self._sync_config_fast_flags()
         self._reassert_launcher_fast_flags()
         is_running = is_roblox_running()
         player_status_observed_at = time.monotonic()

@@ -13,38 +13,10 @@ import stat
 import sys
 from pathlib import Path
 
+from ..config.fast_flags import EXTRA_FLAGS, PRESET_FLAGS
 from ..utils import format_count, log_buffer
 from ..utils.roblox_launchers import LauncherFlagSync
 from .stash_paths import resource_stash_dir
-
-# Preset flag name mapping (mirrors Fishstrap PresetFlags)
-
-PRESET_FLAGS: dict[str, str] = {
-    'Rendering.ManualFullscreen': 'FFlagHandleAltEnterFullscreenManually',
-    'Rendering.DisableScaling': 'DFFlagDisableDPIScale',
-    'Rendering.MSAA': 'FIntDebugForceMSAASamples',
-    'Rendering.FRMQualityOverride': 'DFIntDebugFRMQualityLevelOverride',
-    'Rendering.Mode.DisableD3D11': 'FFlagDebugGraphicsDisableDirect3D11',
-    'Rendering.Mode.D3D11': 'FFlagDebugGraphicsPreferD3D11',
-    'Rendering.Mode.Vulkan': 'FFlagDebugGraphicsPreferVulkan',
-    'Rendering.Mode.OpenGL': 'FFlagDebugGraphicsPreferOpenGL',
-    'Geometry.MeshLOD.Static': 'DFIntCSGLevelOfDetailSwitchingDistanceStatic',
-    'Geometry.MeshLOD.L0': 'DFIntCSGLevelOfDetailSwitchingDistance',
-    'Geometry.MeshLOD.L12': 'DFIntCSGLevelOfDetailSwitchingDistanceL12',
-    'Geometry.MeshLOD.L23': 'DFIntCSGLevelOfDetailSwitchingDistanceL23',
-    'Geometry.MeshLOD.L34': 'DFIntCSGLevelOfDetailSwitchingDistanceL34',
-    'Rendering.TextureQuality.OverrideEnabled': 'DFFlagTextureQualityOverrideEnabled',
-    'Rendering.TextureQuality.Level': 'DFIntTextureQualityOverride',
-}
-
-# Additional standalone toggles not in the preset dict above
-EXTRA_FLAGS: dict[str, str] = {
-    'grey_sky': 'FFlagDebugSkyGray',
-    'pause_voxelizer': 'DFFlagDebugPauseVoxelizer',
-    'grass_max': 'FIntFRMMaxGrassDistance',
-    'grass_min': 'FIntFRMMinGrassDistance',
-    'grass_motion': 'FIntGrassMovementReducedMotionFactor',
-}
 
 CLIENT_SETTINGS_REL = Path('ClientSettings') / 'ClientAppSettings.json'
 APPLEBLOX_CLIENT_SETTINGS_REL = Path('MacOS') / 'ClientSettings' / 'ClientAppSettings.json'
@@ -129,6 +101,9 @@ class FastFlagManager:
 
     def __init__(self, roblox_dirs: list[Path], stash_dir: Path):
         self._roblox_dirs = roblox_dirs
+        # FastFlags from enabled replacer configs; the Modifications tab's own
+        # presets override them
+        self.config_flags: dict[str, str] = {}
         self._stash_dir = stash_dir
 
     # Public API
@@ -200,9 +175,13 @@ class FastFlagManager:
 
         return flags
 
+    def effective_flags(self, settings: dict) -> dict[str, str]:
+        """Flags to write: enabled configs' flags under the Modifications presets."""
+        return {**self.config_flags, **self.build_json(settings)}
+
     def write(self, settings: dict) -> set[Path]:
         """Build flags and write settings, returning dirs blocked by permissions."""
-        flags = self.build_json(settings)
+        flags = self.effective_flags(settings)
         content = json.dumps(flags, indent=2).encode('utf-8') if flags else b'{}'
 
         written_dirs = 0
@@ -303,7 +282,7 @@ class FastFlagManager:
 
     def reassert_launcher_flags(self, settings: dict) -> list[str]:
         """Re-merge Fleasion's flags after a launcher rewrote its store."""
-        return self.sync_launchers(self.build_json(settings))
+        return self.sync_launchers(self.effective_flags(settings))
 
     def reassert_macos_bootstrapper_flags(self, settings: dict) -> int:
         """Merge Fleasion flags into settings rewritten just before a macOS launch.
@@ -317,7 +296,7 @@ class FastFlagManager:
         if sys.platform != 'darwin':
             return 0
 
-        flags = self.build_json(settings)
+        flags = self.effective_flags(settings)
         if not flags:
             return 0
 

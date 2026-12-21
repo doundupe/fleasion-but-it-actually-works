@@ -13,6 +13,7 @@ from typing import Any, Literal, TypeGuard
 
 from ..cache.audio_volume import DEFAULT_VOLUME, clamp_volume
 from ..utils.paths import CONFIG_DIR, CONFIG_FILE, CONFIGS_FOLDER
+from .fast_flags import normalize_fast_flags
 
 # Windows forbids these characters in file and folder names.
 _INVALID_FILENAME_CHARS = frozenset('\\/:*?"<>|')
@@ -1592,6 +1593,29 @@ class ConfigManager:
         config = self._load_config(config_name)
         config['replacement_rules'] = rules
         self._save_config(config_name, config)
+
+    def get_config_fast_flags(self, config_name: str) -> dict[str, str]:
+        """Allowlisted FastFlags a config carries."""
+        return normalize_fast_flags(self._load_config(config_name).get('fast_flags'))
+
+    def set_config_fast_flags(self, config_name: str, flags: dict[str, str]) -> None:
+        """Store FastFlags in a config; flags outside the allowlist are dropped."""
+        config = self._load_config(config_name)
+        cleaned = normalize_fast_flags(flags)
+        if cleaned:
+            config['fast_flags'] = cleaned
+        else:
+            config.pop('fast_flags', None)
+        self._save_config(config_name, config)
+
+    def get_enabled_fast_flags(self) -> dict[str, str]:
+        """FastFlags of every enabled config, later ones winning; none with proxy features off."""
+        if not self.proxy_features_enabled:
+            return {}
+        flags: dict[str, str] = {}
+        for name in self.enabled_configs:
+            flags.update(self.get_config_fast_flags(name))
+        return flags
 
     @property
     def replacement_rules(self) -> list:

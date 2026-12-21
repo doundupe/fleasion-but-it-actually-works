@@ -450,6 +450,35 @@ class ConfigManagerEncodingTests(unittest.TestCase):
             self.assertEqual(removals, set())
             self.assertEqual(manager.get_replacement_volumes(), {200: 250, 201: 30, 203: 400})
 
+    def test_config_fast_flags_follow_enabled_configs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_manager_module = self._load_manager_for(Path(tmp))
+
+            manager = config_manager_module.ConfigManager()
+            self.assertTrue(manager.create_config('Graphics'))
+            manager.set_config_fast_flags(
+                'Default', {'DFFlagDebugPauseVoxelizer': True, 'FIntDebugForceMSAASamples': 2}
+            )
+            manager.set_config_fast_flags(
+                'Graphics', {'FIntDebugForceMSAASamples': '4', 'FFlagNotAllowed': 'True'}
+            )
+            self.assertEqual(manager.get_config_fast_flags('Graphics'), {'FIntDebugForceMSAASamples': '4'})
+
+            manager.proxy_features_enabled = True
+            manager.enabled_configs = ['Default', 'Graphics']
+            self.assertEqual(
+                manager.get_enabled_fast_flags(),
+                {'DFFlagDebugPauseVoxelizer': 'True', 'FIntDebugForceMSAASamples': '4'},
+            )
+            manager.enabled_configs = ['Graphics']
+            self.assertEqual(manager.get_enabled_fast_flags(), {'FIntDebugForceMSAASamples': '4'})
+            manager.proxy_features_enabled = False
+            self.assertEqual(manager.get_enabled_fast_flags(), {})
+
+            manager.set_config_fast_flags('Graphics', {})
+            saved = json.loads((Path(tmp) / 'FleasionNT' / 'configs' / 'Graphics.json').read_text(encoding='utf-8'))
+            self.assertNotIn('fast_flags', saved)
+
     def test_reserved_numeric_asset_type_range_is_not_treated_as_a_type(self):
         with tempfile.TemporaryDirectory() as tmp:
             config_manager_module = self._load_manager_for(Path(tmp))

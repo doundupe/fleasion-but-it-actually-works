@@ -971,6 +971,10 @@ class ReplacerConfigWindow(QDialog):
             btn.clicked.connect(lambda checked, a=action: self._config_action(a))
             row1.addWidget(btn)
 
+        fast_flags_btn = QPushButton(tr('replacer.config.fast_flags'))
+        fast_flags_btn.clicked.connect(self._edit_config_fast_flags)
+        row1.addWidget(fast_flags_btn)
+
         # Removed: No Textures checkbox
 
         row1.addStretch()
@@ -1744,6 +1748,12 @@ class ReplacerConfigWindow(QDialog):
     def _store_dropped_replacement_path(self, file_path: str) -> None:
         """Make dropped Configs assets portable while preserving external paths."""
         self.replacement_entry.setText(local_replacement_path_for_storage(file_path))
+
+    def _edit_config_fast_flags(self) -> None:
+        """Open the editor for the FastFlags the edited config carries."""
+        from .config_fast_flags_dialog import ConfigFastFlagsDialog
+
+        ConfigFastFlagsDialog(self.config_manager, self.config_manager.last_config, self).exec()
 
     def _config_action(self, action: str):
         """Handle config management actions."""
