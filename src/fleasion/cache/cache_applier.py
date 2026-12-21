@@ -305,6 +305,12 @@ class CacheApplier:
         # Per-store index metadata carried between passes (incremental rebuild).
         self._index_meta: dict[str, dict] = {}
         self._ledger = AppliedLedger(_LEDGER_DIR)
+        # Last logged diagnostics, so each pass only logs what changed
+        self._strip_note = ''
+        self._failure_note = ''
+        self._pack_fetch_problems: dict[str, int] = {}
+        # TexturePack links whose body was not a texture, tried once per run
+        self._pack_bad_links: dict[str, str] = {}
         self._volumes: dict[int, int] = {}
 
     # -- cache store discovery ------------------------------------------- #
@@ -564,7 +570,19 @@ class CacheApplier:
             self._ledger.save()
 
         log_buffer.log('Cache', f'Cache apply: {report.summary()}')
+        self._log_failure_reasons(report)
         return report
+
+    def _log_failure_reasons(self, report: ApplyReport) -> None:
+        """Log why assets failed, grouped by reason, when the reasons change."""
+        reasons: dict[str, int] = {}
+        for _asset, reason in report.failed:
+            reasons[reason] = reasons.get(reason, 0) + 1
+        ranked = sorted(reasons.items(), key=lambda kv: -kv[1])
+        note = '; '.join(f'{count} x {reason}' for reason, count in ranked)
+        if note and note != self._failure_note:
+            log_buffer.log('Cache', f'Failed: {note}')
+        self._failure_note = note
 
     def _locate(self, store: RbxStorage, candidates: list[bytes]) -> list[str]:
         """Find the cache entries holding an asset, strongest method first."""
@@ -667,10 +685,13 @@ class CacheApplier:
         pack of that texture.
         """
         urls = store.redirect_urls_for_asset_type(_TEXTUREPACK_TYPE_ID)
+        self._pack_fetch_problems = {}
         hashes = self._texturepack_content_hashes(urls)
         broken = 0
+        found = 0
         for content_hash in hashes:
             for id_hex in store.find_ktx2_by_content_hash(content_hash):
+                found += 1
                 blob = store.read_blob(id_hex)
                 entry = parse_rbxh(blob) if blob else None
                 if entry is None:
@@ -680,6 +701,18 @@ class CacheApplier:
                         store.db_path, id_hex, _TEXTUREPACK_RULE, entry.body, _REMOVED_TEXTURE
                     )
                     broken += 1
+        records = self._ledger.records(store.db_path).values()
+        removed = sum(1 for rec in records if rec.rule == _TEXTUREPACK_RULE)
+        note = (
+            f'TexturePack: {len(urls)} map links cached, {len(hashes)} resolved to textures, '
+            f'{found} cached texture packs matched, {removed} removed so far'
+        )
+        if self._pack_fetch_problems:
+            problems = ', '.join(f'{k} x{v}' for k, v in sorted(self._pack_fetch_problems.items()))
+            note += f'; could not read links: {problems}'
+        if note != self._strip_note:
+            log_buffer.log('Cache', note)
+            self._strip_note = note
         return broken
 
     def _restore_disabled(self, store: RbxStorage, active_rules: set[str]) -> int:
@@ -717,16 +750,24 @@ class CacheApplier:
         for cdn_hash, url in urls.items():
             if cdn_hash in known:
                 continue
+            if cdn_hash in self._pack_bad_links:
+                key = self._pack_bad_links[cdn_hash]
+                self._pack_fetch_problems[key] = self._pack_fetch_problems.get(key, 0) + 1
+                continue
             data, status = self._http_get(url, with_place=False)
             if data is None:
-                if status in (403, 404, 410):
-                    # Expired link: Roblox caches a fresh one on the next load
-                    continue
+                # An expired link (403/404/410) is refreshed by Roblox on the next load
+                key = f'HTTP {status}' if status else 'no response'
+                self._pack_fetch_problems[key] = self._pack_fetch_problems.get(key, 0) + 1
                 continue
             body = _decompress_cdn_body(data)
-            known[cdn_hash] = (
-                ktx2_kvd(body).get('contentHash', '') if body[:12] == KTX2_MAGIC else ''
-            )
+            if body[:12] != KTX2_MAGIC:
+                # Not remembered, so a later pass tries this link again
+                key = f'not a KTX2 texture ({body[:8]!r})'
+                self._pack_bad_links[cdn_hash] = key
+                self._pack_fetch_problems[key] = self._pack_fetch_problems.get(key, 0) + 1
+                continue
+            known[cdn_hash] = ktx2_kvd(body).get('contentHash', '')
             changed = True
         if changed:
             self._save_pack_hash_map(known)
