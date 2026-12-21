@@ -130,6 +130,7 @@ def _applier(tmp_path, monkeypatch, volumes: dict[int, int], original: bytes, re
 
     monkeypatch.setattr(cache_applier, 'parse_rbxh', _Entry)
     monkeypatch.setattr(cache_applier, '_LEDGER_DIR', tmp_path / 'applied')
+    monkeypatch.setattr(cache_applier, '_ASSET_ROWS', tmp_path / 'asset_rows.json')
     applier = cache_applier.CacheApplier(_Config(volumes))
     applier._concrete_jobs()
     monkeypatch.setattr(applier, '_original_candidate_bodies', lambda _asset_id: [original])

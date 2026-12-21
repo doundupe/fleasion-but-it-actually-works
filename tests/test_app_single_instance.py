@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -2365,3 +2367,16 @@ def test_macos_relay_failure_reinstall_action_replaces_helper_and_retries(monkey
 
     assert installs == [None]
     assert retries == [None]
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows only')
+def test_running_older_version_is_found_under_its_own_file_name(monkeypatch):
+    def tasklist(command, **_options):
+        image = command[2].removeprefix('IMAGENAME eq ')
+        running = '"Fleasion-v2.5.4-Windows.exe","1234","Console","1","9 K"\n'
+        return SimpleNamespace(stdout=running if image == 'Fleasion*' else '')
+
+    monkeypatch.setattr(subprocess, 'run', tasklist)
+    monkeypatch.setattr(sys, 'executable', 'C:\\Fleasion-v2.5.8-Windows.exe')
+
+    assert app_module._other_fleasion_pids() == [1234]

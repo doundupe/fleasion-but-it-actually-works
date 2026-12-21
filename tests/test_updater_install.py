@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from packaging.version import Version
 
@@ -99,3 +99,61 @@ def test_swap_and_roll_back_keep_exactly_one_runnable_exe(tmp_path: Path) -> Non
     assert exe.read_bytes() == b'MZ-old'
     assert not old.exists()
     assert (tmp_path / 'Fleasion.exe.failed').read_bytes() == b'MZ-new'
+
+
+def _published(version: str) -> ReleaseCandidate:
+    return _release(
+        version=Version(version),
+        tag=f'v{version}',
+        asset_url=f'https://github.com/o/r/releases/download/v{version}/x.exe',
+    )
+
+
+def test_install_skips_to_the_newest_release(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    import requests
+
+    fetched: list[str] = []
+
+    class _Response:
+        headers: ClassVar[dict[str, str]] = {}
+
+        def __enter__(self) -> _Response:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def iter_content(self, _size: int) -> list[bytes]:
+            return [b'MZ' + fetched[-1].encode()]
+
+    def get(url: str, **_options: object) -> _Response:
+        fetched.append(url)
+        return _Response()
+
+    monkeypatch.setattr(requests, 'get', get)
+    monkeypatch.setattr(updater, 'can_install_in_place', lambda release: bool(release.asset_url))
+    monkeypatch.setattr(updater, 'self_test_build', lambda _path: None)
+    # Prompted for 9.0; 9.4 is out when Install is clicked, 9.5 while it downloads
+    answers = [_published('9.4.0'), _published('9.5.0'), _published('9.5.0')]
+    target = tmp_path / 'new.exe'
+    downloader = updater._Downloader(_published('9.0.0'), target, lambda: answers.pop(0))
+    switched: list[str] = []
+    downloader.switched.connect(lambda release: switched.append(release.tag))
+    downloader._run()
+
+    assert switched == ['v9.4.0', 'v9.5.0']
+    assert [url.split('/')[-2] for url in fetched] == ['v9.4.0', 'v9.5.0']
+    assert target.read_bytes().endswith(b'v9.5.0/x.exe')
+
+
+def test_install_keeps_the_prompted_release_when_github_is_silent(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    monkeypatch.setattr(updater, 'can_install_in_place', lambda _release: True)
+    downloader = updater._Downloader(_published('9.0.0'), tmp_path / 'new.exe', lambda: None)
+
+    assert downloader._take_newest() is False
+    assert downloader.release.tag == 'v9.0.0'

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from fleasion.cache import cache_applier
+from fleasion.cache.rbx_cache_key import content_entry_id
 from fleasion.cache.rbx_storage import (
     KTX2_MAGIC,
     MAGIC,
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 HASH = 'b72ef262c9002d369825b73184c6bce0'
+# On the shipped list, never loaded on this PC
+UNSEEN = '0123456789abcdef0123456789abcdef'
+RELATED_ROW = '02' * 16
 CDN_URLS = [
     f'https://contentdelivery.roblox.com/v1/bytes/sc0/{HASH}?__token__=a&encoding=zstd',
     f'https://fts.rbxcdn.com/v2/sc2/{HASH}?encoding=zstd&version=1&__token__=a&Expires=1',
@@ -58,33 +62,44 @@ def _blob(url: str, status: int, headers: bytes, body: bytes) -> bytes:
 
 
 def _cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str) -> Path:
+    texture_row = content_entry_id(HASH, 63)
+    assert texture_row is not None
     db = tmp_path / 'rbx-storage.db'
     con = sqlite3.connect(db)
     con.execute(
         'CREATE TABLE files (id BLOB PRIMARY KEY NOT NULL, content BLOB, '
-        'size INTEGER DEFAULT 0 NOT NULL, category INTEGER DEFAULT 0 NOT NULL)'
+        'size INTEGER DEFAULT 0 NOT NULL, hits INTEGER DEFAULT 0 NOT NULL, '
+        'atime INTEGER DEFAULT 0 NOT NULL, category INTEGER DEFAULT 0 NOT NULL, '
+        'score INTEGER DEFAULT 0 NOT NULL, ttl INTEGER DEFAULT 0 NOT NULL)'
     )
     redirect = _blob(url, 302, b'roblox-assettypeid: 63\r\n', b'')
     texture = _blob('', 200, b'', _ktx2('abc', b'cached mip pack'))
-    for number, (blob, category) in enumerate(((redirect, REDIRECT_CATEGORY), (texture, 10))):
+    for entry_id, blob, category in (
+        ('00' * 16, redirect, REDIRECT_CATEGORY),
+        (texture_row, texture, 10),
+        # Another mip pack of it, whose redirect is gone
+        (RELATED_ROW, texture, 10),
+    ):
         con.execute(
-            'INSERT INTO files VALUES (?, ?, ?, ?)',
-            (bytes([number] * 16), blob, len(blob), category),
+            'INSERT INTO files (id, content, size, category) VALUES (?, ?, ?, ?)',
+            (bytes.fromhex(entry_id), blob, len(blob), category),
         )
     con.commit()
     con.close()
     monkeypatch.setattr(cache_applier, '_LEDGER_DIR', tmp_path / 'applied')
     monkeypatch.setattr(cache_applier, '_PACK_HASH_MAP', tmp_path / 'texturepack_hashes.json')
+    monkeypatch.setattr(cache_applier, '_ASSET_ROWS', tmp_path / 'asset_rows.json')
+    monkeypatch.setattr(cache_applier, '_known_pack_hashes', lambda: {UNSEEN})
     monkeypatch.setattr(cache_applier, 'detect_current_place_id', lambda: None)
     monkeypatch.setattr(cache_applier.CacheApplier, 'storage_targets', staticmethod(lambda: [db]))
     return db
 
 
-def _texture(db: Path) -> bytes:
+def _body(db: Path, entry_id: str | None) -> bytes | None:
+    assert entry_id is not None
     with RbxStorage(db) as store:
-        entry = parse_rbxh(store.read_blob('01' * 16) or b'')
-    assert entry is not None
-    return entry.body
+        entry = parse_rbxh(store.read_blob(entry_id) or b'')
+    return entry.body if entry is not None else None
 
 
 @pytest.mark.parametrize('url', CDN_URLS)
@@ -94,37 +109,44 @@ def test_packs_are_removed_whichever_cdn_serves_them(
     db = _cache(tmp_path, monkeypatch, url)
     # Older versions saved a link they could not read as a blank value
     (tmp_path / 'texturepack_hashes.json').write_text(f'{{"{HASH}": ""}}', encoding='utf-8')
-    asked: list[str] = []
 
-    def get(_self: object, asked_url: str, **_options: object) -> tuple[bytes, int]:
-        asked.append(asked_url)
-        return _ktx2('abc', b'first mip pack'), 200
+    def no_download(_self: object, asked_url: str, **_options: object) -> tuple[None, int]:
+        pytest.fail(f'Signed links expire, so none may be needed: {asked_url}')
 
-    monkeypatch.setattr(cache_applier.CacheApplier, '_http_get', get)
-    report = cache_applier.CacheApplier(_Config()).apply()
+    monkeypatch.setattr(cache_applier.CacheApplier, '_http_get', no_download)
+    applier = cache_applier.CacheApplier(_Config())
+    report = applier.apply()
 
-    assert asked == [url]
-    assert report.texturepack_maps_stripped == 1
-    assert _texture(db) == cache_applier._REMOVED_TEXTURE
+    rows = [content_entry_id(HASH, 63), RELATED_ROW, content_entry_id(UNSEEN, 63)]
+    assert report.texturepack_maps_stripped == len(rows)
+    assert [_body(db, row) for row in rows] == [cache_applier._REMOVED_TEXTURE] * len(rows)
+    assert applier.apply().texturepack_maps_stripped == 0
 
 
-def test_expired_link_is_not_asked_again_until_roblox_renews_it(
+def test_packs_seen_before_are_removed_from_an_emptied_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _cache(tmp_path, monkeypatch, CDN_URLS[0])
-    asked: list[str] = []
+    db = _cache(tmp_path, monkeypatch, CDN_URLS[0])
+    config = _Config()
+    cache_applier.CacheApplier(config).apply()
+    with sqlite3.connect(db) as con:
+        con.execute('DELETE FROM files')
+    con.close()
 
-    def get(_self: object, url: str, **_options: object) -> tuple[None, int]:
-        asked.append(url)
-        return None, 403
+    cache_applier.CacheApplier(config).apply()
+    assert _body(db, content_entry_id(HASH, 63)) == cache_applier._REMOVED_TEXTURE
 
-    monkeypatch.setattr(cache_applier.CacheApplier, '_http_get', get)
-    applier = cache_applier.CacheApplier(_Config())
-    applier._texturepack_content_hashes({HASH: 'https://fts.rbxcdn.com/old'})
-    applier._texturepack_content_hashes({HASH: 'https://fts.rbxcdn.com/old'})
-    applier._texturepack_content_hashes({HASH: 'https://fts.rbxcdn.com/new'})
+    config.proxy_features_enabled = False
+    applier = cache_applier.CacheApplier(config)
+    applier.apply()
+    # Nothing was cached under it before, so Roblox has to download it again
+    assert _body(db, content_entry_id(UNSEEN, 63)) is None
 
-    assert asked == ['https://fts.rbxcdn.com/old', 'https://fts.rbxcdn.com/new']
+
+def test_shipped_pack_list_is_usable() -> None:
+    hashes = cache_applier._known_pack_hashes()
+    assert hashes
+    assert all(content_entry_id(cdn_hash, 63) for cdn_hash in hashes)
 
 
 @pytest.mark.parametrize(
@@ -174,6 +196,7 @@ def test_clearing_the_cache_keeps_records_that_are_still_needed(
     own = tmp_path / 'own'
     (own / 'applied').mkdir(parents=True)
     (own / 'texturepack_hashes.json').write_text('{}', encoding='utf-8')
+    (own / 'asset_rows.json').write_text('{}', encoding='utf-8')
     (own / 'model.obj').touch()
     monkeypatch.setattr(paths, 'APP_CACHE_DIR', own)
     monkeypatch.setattr(platform_windows, 'STORAGE_DB', db)
@@ -186,4 +209,5 @@ def test_clearing_the_cache_keeps_records_that_are_still_needed(
 
     assert (own / 'applied').exists() is locked
     assert (own / 'texturepack_hashes.json').exists()
+    assert (own / 'asset_rows.json').exists()
     assert not (own / 'model.obj').exists()

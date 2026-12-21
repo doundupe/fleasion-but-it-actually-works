@@ -3,9 +3,9 @@
 A cache replacement outlives its rule: Roblox keeps serving the replaced body
 until it happens to download the asset again. Every entry the applier writes is
 recorded here with the rule that wrote it and a copy of the body it replaced.
-When that rule is no longer enabled, the copy is written back (or, for entries
-replaced before this ledger existed, the entry is dropped so Roblox downloads
-the original again).
+When that rule is no longer enabled, the copy is written back. Entries without a
+copy, because Fleasion added them before Roblox downloaded the asset, are dropped
+so Roblox downloads the original.
 """
 
 from __future__ import annotations
@@ -117,8 +117,12 @@ class AppliedLedger:
         """Return a copy of the records kept for one database."""
         return dict(self._records.get(self.store_key(db_path), {}))
 
+    def record(self, db_path: Path, entry_id: str) -> LedgerRecord | None:
+        """Return the record of one entry, if Fleasion wrote it."""
+        return self._records.get(self.store_key(db_path), {}).get(entry_id)
+
     def has(self, db_path: Path, entry_id: str) -> bool:
-        return entry_id in self._records.get(self.store_key(db_path), {})
+        return self.record(db_path, entry_id) is not None
 
     def backup(self, db_path: Path, entry_id: str) -> bytes | None:
         """Return the original body saved for an entry, if there is one."""
@@ -133,8 +137,8 @@ class AppliedLedger:
         """Record that ``rule`` wrote ``written`` over an entry holding ``current``.
 
         The first body seen that is not one Fleasion wrote is kept as the
-        original. An entry that already held ``written`` when first seen was
-        replaced before the ledger existed, so no original can be saved for it.
+        original. For an entry Fleasion adds itself, or replaced before the ledger
+        existed, ``current`` equals ``written`` and there is no original to save.
         """
         store_key = self.store_key(db_path)
         entries = self._records.setdefault(store_key, {})

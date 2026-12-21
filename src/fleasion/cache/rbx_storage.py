@@ -23,9 +23,10 @@ in the ``content`` column; larger ones store it as a file at
 ``rbx-storage/<first two hex of id>/<id>`` with ``content`` set to NULL. The
 ``size`` column is the full stored length including the wrapper.
 
-Entry keys (the 16-byte ``id``) are an opaque Roblox hash that cannot be derived
-from an asset id or URL, so an asset is located by content fingerprint
-(MD5 + length of its body), the same way rbxcache/ReCache do it.
+The 16-byte ``id`` of a row is a hash of the request that filled it, which
+``rbx_cache_key`` works out, so rows can be written before Roblox downloads the
+asset. Rows of requests Fleasion cannot predict are located by content
+fingerprint instead (MD5 + length of the body), as rbxcache/ReCache do.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ import re
 import sqlite3
 import struct
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -54,6 +56,7 @@ MAGIC = b'RBXH'
 # Roblox keeps entries up to this body... (actually full-blob) size inline in
 # the DB and spills larger ones to a file. rbxcache uses 7000 as the threshold.
 INLINE_MAX = 7000
+CONTENT_CATEGORY = 10
 REDIRECT_CATEGORY = 11
 # Roblox picks the CDN per user and region, e.g. contentdelivery.roblox.com/v1/bytes
 # or fts.rbxcdn.com/v2, so any of its hosts counts; the path ends in the content hash
@@ -64,6 +67,7 @@ _CDN_URL_RE = re.compile(
 
 # HTTP status that marks a real cached body (not a redirect/placeholder).
 _HTTP_OK = 200
+_RBXH_VERSION = 2
 
 
 # --------------------------------------------------------------------------- #
@@ -211,6 +215,16 @@ def build_with_new_body(blob: bytes, entry: RbxhEntry, new_body: bytes) -> bytes
     struct.pack_into('<I', out, o + 13, len(new_body) & _MASK)  # bodyLen
     struct.pack_into('<I', out, o + 17, rbxh_checksum(new_body))  # bodySum
     return bytes(out) + new_body
+
+
+def build_content_blob(body: bytes) -> bytes:
+    """Wrap a body the way Roblox stores CDN downloads: no URL and no headers."""
+    return (
+        MAGIC
+        + struct.pack('<II', _RBXH_VERSION, 0)
+        + struct.pack('<BIIIIII', 0, _HTTP_OK, 0, 0, len(body), rbxh_checksum(body), 0)
+        + body
+    )
 
 
 def fingerprint(body: bytes) -> tuple[str, int]:
@@ -586,6 +600,39 @@ class RbxStorage:
             except OSError:
                 pass
         self._con.commit()
+
+    def insert_entries(self, bodies: dict[str, bytes]) -> None:
+        """Add content rows for downloads Roblox has not made yet, in one commit.
+
+        Roblox looks a row up by id before it downloads, so it serves these as if
+        it had cached them itself. An existing row with the same id is replaced.
+        """
+        assert self._con is not None
+        now = time.time_ns() // 1_000_000
+        rows: list[tuple[bytes, bytes | None, int, int, int, int]] = []
+        for id_hex, body in bodies.items():
+            blob = build_content_blob(body)
+            inline = len(blob) <= INLINE_MAX
+            if not inline:
+                blob_path = self._blob_path(id_hex)
+                blob_path.parent.mkdir(parents=True, exist_ok=True)
+                self._atomic_write(blob_path, blob)
+            rows.append(
+                (
+                    bytes.fromhex(id_hex),
+                    blob if inline else None,
+                    len(blob),
+                    now,
+                    CONTENT_CATEGORY,
+                    now,
+                )
+            )
+        with self._con:
+            self._con.executemany(
+                'INSERT OR REPLACE INTO files (id, content, size, atime, category, score, ttl) '
+                'VALUES (?, ?, ?, ?, ?, ?, 0)',
+                rows,
+            )
 
     def delete_entry(self, id_hex: str) -> bool:
         """Drop an entry so Roblox re-downloads the original asset next time."""

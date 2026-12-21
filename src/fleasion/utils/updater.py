@@ -188,38 +188,71 @@ def roll_back_update(exe: Path, old: Path) -> None:
 
 
 class _Downloader(QObject):
-    """Stream a release asset to disk off the UI thread."""
+    """Stream the newest release's asset to disk off the UI thread.
 
+    The prompt may have been open for days, so ``newest`` is asked again before
+    the download, and once more after it, instead of installing a release that is
+    itself outdated and prompting for the next one right after.
+    """
+
+    switched = pyqtSignal(object)  # newer ReleaseCandidate taken instead
     progress = pyqtSignal(int, int)  # (received, total)
     checking = pyqtSignal()  # download complete, self-test running
     done = pyqtSignal(str)  # downloaded path
     failed = pyqtSignal(str)
 
-    def __init__(self, release: ReleaseCandidate, target: Path) -> None:
+    def __init__(
+        self,
+        release: ReleaseCandidate,
+        target: Path,
+        newest: Callable[[], ReleaseCandidate | None],
+    ) -> None:
         super().__init__()
         self.release = release
         self.target = target
+        self._newest = newest
         self.cancelled = threading.Event()
 
     def start(self) -> None:
         threading.Thread(target=self._run, daemon=True).start()
 
-    def _run(self) -> None:
+    def _take_newest(self) -> bool:
+        """Switch to a release published since the current one was found, if any."""
+        newest = self._newest()
+        if (
+            newest is None
+            or newest.version <= self.release.version
+            or not can_install_in_place(newest)
+        ):
+            return False
+        self.release = newest
+        self.switched.emit(newest)
+        return True
+
+    def _fetch(self) -> str | None:
+        """Download the current release; return what is wrong with the file, if anything."""
         import requests
 
+        log_buffer.log('Update', f'Downloading {self.release.asset_url}')
+        with requests.get(self.release.asset_url, stream=True, timeout=30) as response:
+            response.raise_for_status()
+            total = int(response.headers.get('Content-Length') or self.release.asset_size or 0)
+            received = 0
+            with self.target.open('wb') as handle:
+                for chunk in response.iter_content(_DOWNLOAD_CHUNK):
+                    if self.cancelled.is_set():
+                        raise InterruptedError('cancelled')
+                    handle.write(chunk)
+                    received += len(chunk)
+                    self.progress.emit(received, total)
+        return verify_download(self.target, self.release)
+
+    def _run(self) -> None:
         try:
-            with requests.get(self.release.asset_url, stream=True, timeout=30) as response:
-                response.raise_for_status()
-                total = int(response.headers.get('Content-Length') or self.release.asset_size or 0)
-                received = 0
-                with self.target.open('wb') as handle:
-                    for chunk in response.iter_content(_DOWNLOAD_CHUNK):
-                        if self.cancelled.is_set():
-                            raise InterruptedError('cancelled')
-                        handle.write(chunk)
-                        received += len(chunk)
-                        self.progress.emit(received, total)
-            problem = verify_download(self.target, self.release)
+            self._take_newest()
+            problem = self._fetch()
+            while problem is None and self._take_newest():
+                problem = self._fetch()
             if problem is None:
                 self.checking.emit()
                 problem = self_test_build(self.target)
@@ -380,16 +413,24 @@ class UpdateManager(QObject):
         progress.setValue(0)
         self._progress = progress
 
-        downloader = _Downloader(release, part)
+        downloader = _Downloader(release, part, self._checker.resolver.check)
         self._downloader = downloader
         progress.canceled.connect(downloader.cancelled.set)
+        downloader.switched.connect(self._on_switched)
         downloader.progress.connect(self._on_progress)
         downloader.checking.connect(self._on_checking)
         downloader.failed.connect(self._on_failed)
         self._release = release
         downloader.done.connect(self._on_downloaded)
-        log_buffer.log('Update', f'Downloading {release.asset_url}')
         downloader.start()
+
+    def _on_switched(self, release: ReleaseCandidate) -> None:
+        """Follow the downloader to a release newer than the one prompted for."""
+        self._release = release
+        latest = UpdateResolver.display_version(release.tag)
+        log_buffer.log('Update', f'Fleasion {latest} is out by now; installing that instead')
+        if self._progress is not None:
+            self._progress.setLabelText(tr('ui.utils.updater.downloading', value0=latest))
 
     def _on_downloaded(self, path: str) -> None:
         if self._release is not None:

@@ -161,6 +161,8 @@ class CacheReplacementService:
             sig = self._signatures()
             if not forced and sig == last_sig:
                 continue
+            # A new cache is empty: fill it before the game starts loading
+            forced = forced or not sig.keys() <= last_sig.keys()
             if not forced and not gap_elapsed:
                 # Keep polling meanwhile, so a toggle never waits for the gap
                 continue

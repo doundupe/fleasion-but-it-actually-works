@@ -59,14 +59,19 @@ def cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     con = sqlite3.connect(db)
     con.execute(
         'CREATE TABLE files (id BLOB PRIMARY KEY NOT NULL, content BLOB, '
-        'size INTEGER DEFAULT 0 NOT NULL, category INTEGER DEFAULT 0 NOT NULL)'
+        'size INTEGER DEFAULT 0 NOT NULL, hits INTEGER DEFAULT 0 NOT NULL, '
+        'atime INTEGER DEFAULT 0 NOT NULL, category INTEGER DEFAULT 0 NOT NULL, '
+        'score INTEGER DEFAULT 0 NOT NULL, ttl INTEGER DEFAULT 0 NOT NULL)'
     )
     con.commit()
     con.close()
     _add(db, 1, ORIGINAL)
     _add(db, 2, LARGE_ORIGINAL)
     monkeypatch.setattr(cache_applier, '_LEDGER_DIR', tmp_path / 'applied')
+    monkeypatch.setattr(cache_applier, '_ASSET_ROWS', tmp_path / 'asset_rows.json')
     monkeypatch.setattr(cache_applier, 'detect_current_place_id', lambda: None)
+    # These assets are only found by content
+    monkeypatch.setattr(cache_applier.CacheApplier, '_asset_redirect', lambda *_args: None)
     monkeypatch.setattr(cache_applier.CacheApplier, 'storage_targets', staticmethod(lambda: [db]))
     monkeypatch.setattr(
         cache_applier.CacheApplier,

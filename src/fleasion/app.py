@@ -3812,25 +3812,28 @@ def _other_fleasion_pids() -> list:
 
     try:
         if exe_name.lower() not in ('python.exe', 'python3.exe'):
-            result = subprocess.run(
-                ['tasklist', '/FI', f'IMAGENAME eq {exe_name}', '/FO', 'CSV', '/NH'],
-                capture_output=True,
-                text=True,
-                encoding='utf-8',
-                errors='replace',
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                timeout=10,
-            )
-            for line in result.stdout.strip().splitlines():
-                line = line.strip().strip('"')
-                parts = line.split('","')
-                if len(parts) >= 2:
+            # Release files carry their version in the name, so an older Fleasion
+            # still running is called differently; a renamed one only matches itself
+            for image in dict.fromkeys(('Fleasion*', exe_name)):
+                result = subprocess.run(
+                    ['tasklist', '/FI', f'IMAGENAME eq {image}', '/FO', 'CSV', '/NH'],
+                    capture_output=True,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    timeout=10,
+                )
+                for line in result.stdout.strip().splitlines():
+                    parts = line.strip().strip('"').split('","')
+                    if len(parts) < 2:
+                        continue
                     try:
                         pid = int(parts[1])
-                        if pid not in safe_pids:
-                            pids.append(pid)
-                    except ValueError, IndexError:
-                        pass
+                    except ValueError:
+                        continue
+                    if pid not in safe_pids and pid not in pids:
+                        pids.append(pid)
         else:
             ps_cmd = (
                 'Get-CimInstance Win32_Process -Filter "Name=\'python.exe\'" | '
