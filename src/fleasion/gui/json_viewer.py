@@ -241,10 +241,12 @@ class AssetFetcherThread(QThread):
             elif isinstance(val, str) and (val.startswith('http://') or val.startswith('https://')):
                 from urllib.parse import urlparse as _up
 
+                from ..utils.roblox_auth import is_roblox_url
+
                 parsed = _up(val)
                 hostname = (parsed.hostname or '').lower()
                 path = parsed.path + ('?' + parsed.query if parsed.query else '')
-                is_roblox = 'roblox.com' in hostname
+                is_roblox = is_roblox_url(val)
 
                 cookie = self._get_roblosecurity() if is_roblox else None
                 extra = {'Cookie': f'.ROBLOSECURITY={cookie};'} if cookie else None

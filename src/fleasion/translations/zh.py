@@ -1778,7 +1778,7 @@ CHINESE: dict[str, str] = {
     'ui.gui.settings_tab.system_proxy': '系统代理',
     'ui.gui.settings_tab.token_import_failed': '令牌导入失败',
     'ui.gui.settings_tab.token_imported': '令牌已导入',
-    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': '关闭代理功能会停止替换器、抓取器、加入子场景、重新加入保留服务器和子场景黑名单，因为它们依赖本地代理。是否继续？',
+    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': '关闭代理功能会停止替换器、抓取器、加入子场景、重新加入保留服务器和子场景黑名单，因为它们依赖本地代理。已替换的资源会被还原；重新加入游戏即可看到原始资源。是否继续？',
     'ui.gui.settings_tab.unable_to_detect_linux_roblox_clients': '无法检测 Linux Roblox 客户端。',
     'ui.gui.settings_tab.upstream_transport': '上游传输',
     'ui.gui.settings_tab.value_is_currently_the_only_supported_linux': '{value0} 目前是唯一受支持的 Linux 客户端。',

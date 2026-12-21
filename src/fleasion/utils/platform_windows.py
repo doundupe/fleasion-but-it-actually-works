@@ -1755,12 +1755,19 @@ def delete_cache() -> list[str]:
 
     import shutil
 
-    # Delete Fleasion APP_CACHE_DIR (preserve predownloaded assets only)
+    # Delete Fleasion APP_CACHE_DIR (preserve predownloaded assets and replacement records)
     from .paths import APP_CACHE_DIR
 
     if APP_CACHE_DIR.exists():
         try:
-            _preserve_set = {APP_CACHE_DIR / 'predownloaded'}
+            _preserve_set = {
+                APP_CACHE_DIR / 'predownloaded',
+                APP_CACHE_DIR / 'texturepack_hashes.json',
+            }
+            if any(Path(db).exists() for db in (STORAGE_DB, STORAGE_DB_GDK)):
+                # Roblox's cache could not be deleted, so the record of what was
+                # replaced in it is still needed to put the originals back
+                _preserve_set.add(APP_CACHE_DIR / 'applied')
             for child in APP_CACHE_DIR.iterdir():
                 if child in _preserve_set:
                     continue

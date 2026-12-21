@@ -4640,8 +4640,12 @@ def main():
         proxy_master.start()
         _refresh_managed_read_only_guard()
     elif config_manager.uses_cache_injection:
-        state = 'on' if config_manager.proxy_features_enabled else 'off'
-        log_buffer.log('Proxy', f'Proxy features {state}: replacements go through the cache')
+        state = (
+            'on: replacements go through the cache'
+            if config_manager.proxy_features_enabled
+            else 'off: no replacements are applied'
+        )
+        log_buffer.log('Proxy', f'Proxy features {state}')
         from .utils.roblox_launchers import custom_roblox_path, describe_launchers, find_launchers
 
         log_buffer.log(

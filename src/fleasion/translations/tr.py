@@ -1778,7 +1778,7 @@ TURKISH: dict[str, str] = {
     'ui.gui.settings_tab.system_proxy': 'Sistem Proxy’si',
     'ui.gui.settings_tab.token_import_failed': 'Jeton İçe Aktarma Başarısız',
     'ui.gui.settings_tab.token_imported': 'Jeton İçe Aktarıldı',
-    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Proxy özelliklerini kapatmak; yerel proxy’ye bağlı oldukları için Değiştirici, Tarayıcı, Subplace’e Katılma Aracı, Rezerve Sunucuya Yeniden Katılma ve Alt Yer Kara Listesi’ni durdurur. Devam edilsin mi?',
+    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Proxy özelliklerini kapatmak; yerel proxy’ye bağlı oldukları için Değiştirici, Tarayıcı, Subplace’e Katılma Aracı, Rezerve Sunucuya Yeniden Katılma ve Alt Yer Kara Listesi’ni durdurur. Değiştirilen varlıklar geri yüklenir; orijinalleri görmek için oyuna yeniden katılın. Devam edilsin mi?',
     'ui.gui.settings_tab.unable_to_detect_linux_roblox_clients': 'Linux Roblox istemcileri algılanamadı.',
     'ui.gui.settings_tab.upstream_transport': 'Üst Akış Aktarımı',
     'ui.gui.settings_tab.value_is_currently_the_only_supported_linux': '{value0} şu anda desteklenen tek Linux istemcisidir.',

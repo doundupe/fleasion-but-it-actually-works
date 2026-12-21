@@ -1778,7 +1778,7 @@ PORTUGUESE: dict[str, str] = {
     'ui.gui.settings_tab.system_proxy': 'Proxy do sistema',
     'ui.gui.settings_tab.token_import_failed': 'Falha ao importar token',
     'ui.gui.settings_tab.token_imported': 'Token importado',
-    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Desativar os recursos de proxy interromperá o Substituidor, o Extrator, o Acesso à subplace, o Retorno ao servidor reservado e a Lista de bloqueio de subplaces, pois eles dependem do proxy local. Continuar?',
+    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Desativar os recursos de proxy interromperá o Substituidor, o Extrator, o Acesso à subplace, o Retorno ao servidor reservado e a Lista de bloqueio de subplaces, pois eles dependem do proxy local. Os recursos substituídos são restaurados; entre novamente no jogo para ver os originais. Continuar?',
     'ui.gui.settings_tab.unable_to_detect_linux_roblox_clients': 'Não foi possível detectar clientes Roblox no Linux.',
     'ui.gui.settings_tab.upstream_transport': 'Transporte upstream',
     'ui.gui.settings_tab.value_is_currently_the_only_supported_linux': '{value0} é atualmente o único cliente Linux compatível.',

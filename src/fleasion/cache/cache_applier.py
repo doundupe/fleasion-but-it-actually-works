@@ -28,16 +28,23 @@ from __future__ import annotations
 import io
 import json
 import re
+import sqlite3
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..utils import log_buffer
 from ..utils.paths import APP_CACHE_DIR, STORAGE_DB, STORAGE_DB_GDK
+from ..utils.roblox_auth import is_roblox_url
 from .applied_ledger import AppliedLedger
 from .audio_volume import DEFAULT_VOLUME, change_volume, looks_like_audio
 from .rbx_storage import KTX2_MAGIC, RbxStorage, fingerprint, ktx2_kvd, parse_rbxh
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _ASSET_URL = 'https://assetdelivery.roblox.com/v1/asset/?id={id}'
 
@@ -76,6 +83,13 @@ _PACK_HASH_MAP = APP_CACHE_DIR / 'texturepack_hashes.json'
 # Overwritten entries and their original bodies, for undoing disabled rules
 _LEDGER_DIR = APP_CACHE_DIR / 'applied'
 _TEXTUREPACK_RULE = 'texturepack:remove'
+
+# Bundled bodies that removal rules write over an asset
+_BLANK_ASSETS = ('empty.mesh', 'empty.ogg', 'empty.mp3', 'empty.tex')
+_RGBA_PIXEL_BYTES = 4
+# TexturePack links read at once; a map has hundreds of them
+_PACK_LINK_WORKERS = 8
+_EXPIRED_LINK_STATUSES = frozenset({401, 403, 404, 410})
 
 _JOIN_RE = re.compile(rb"Joining game '[^']*' place (\d+)")
 
@@ -250,6 +264,8 @@ class ApplyReport:
     entries_written: int = 0
     texturepack_maps_stripped: int = 0
     restored: int = 0  # entries put back because their rule was turned off
+    restore_failed: int = 0  # entries still waiting to be put back
+    interrupted: bool = False  # the rules changed or Fleasion closed mid-pass
     place_id: int | None = None
 
     @property
@@ -265,6 +281,10 @@ class ApplyReport:
             text += f', {self.texturepack_maps_stripped} TexturePack maps stripped'
         if self.restored:
             text += f', {self.restored} restored'
+        if self.restore_failed:
+            text += f', {self.restore_failed} could not be restored yet'
+        if self.interrupted:
+            text += ', interrupted'
         if self.place_id:
             text += f' (place {self.place_id})'
         return text
@@ -309,9 +329,12 @@ class CacheApplier:
         self._strip_note = ''
         self._failure_note = ''
         self._pack_fetch_problems: dict[str, int] = {}
-        # TexturePack links whose body was not a texture, tried once per run
+        # TexturePack links that cannot work; Roblox signs a new one when it reloads
         self._pack_bad_links: dict[str, str] = {}
         self._volumes: dict[int, int] = {}
+        # Rules of the last pass that undid everything it had to
+        self._settled_rules: set[str] | None = None
+        self._should_stop: Callable[[], bool] = lambda: False
 
     # -- cache store discovery ------------------------------------------- #
 
@@ -341,11 +364,14 @@ class CacheApplier:
     def place_id(self) -> int | None:
         return self._place_override or self._active_place
 
-    def _http_get(self, url: str, *, with_place: bool = True) -> tuple[bytes | None, int]:
+    def _http_get(
+        self, url: str, *, with_place: bool = True, with_login: bool = True
+    ) -> tuple[bytes | None, int]:
         import requests
 
         headers = {'User-Agent': 'Roblox/WinInet'}
-        cookie = self._cookie()
+        # Configs can point at any site, so the login only ever goes to Roblox
+        cookie = self._cookie() if with_login and is_roblox_url(url) else None
         if cookie:
             headers['Cookie'] = f'.ROBLOSECURITY={cookie}'
         if with_place and self.place_id:
@@ -508,20 +534,22 @@ class CacheApplier:
 
     # -- apply ------------------------------------------------------------ #
 
-    def apply(self) -> ApplyReport:
-        """Apply all enabled rules to every available cache store."""
+    def apply(self, should_stop: Callable[[], bool] | None = None) -> ApplyReport:
+        """Apply all enabled rules to every available cache store.
+
+        ``should_stop`` is polled during the slow parts; once it returns True
+        the pass ends early with everything written so far recorded.
+        """
+        self._should_stop = should_stop or (lambda: False)
         report = ApplyReport()
         jobs, skipped, strip_texture_packs = self._concrete_jobs()
         report.skipped.extend(skipped)
         active_rules = {self._job_rule(orig, mode, value) for orig, mode, value in jobs}
         if strip_texture_packs:
             active_rules.add(_TEXTUREPACK_RULE)
-        if not jobs and not strip_texture_packs and self._ledger.is_empty():
+        idle = not active_rules
+        if idle and self._ledger.is_empty() and self._settled_rules == active_rules:
             return report
-
-        self._active_place = detect_current_place_id()
-        self._failed_this_pass = set()
-        report.place_id = self.place_id
 
         targets = self.storage_targets()
         if not targets:
@@ -537,8 +565,6 @@ class CacheApplier:
                 # Roblox has not created its cache yet (fresh launch)
                 store.close()
                 continue
-            key = str(store.db_path)
-            self._index_meta[key] = store.build_index(self._index_meta.get(key))
             stores.append(store)
         if not stores:
             for orig, _mode, _value in jobs:
@@ -546,32 +572,63 @@ class CacheApplier:
             return report
         try:
             # Undo first, so a rule that now targets the same entry rewrites it
+            # and before indexing, which reads the whole cache and can take minutes
+            self._undo_disabled(stores, active_rules, report)
+            if idle:
+                return report
+
+            self._active_place = detect_current_place_id()
+            self._failed_this_pass = set()
+            report.place_id = self.place_id
             for store in stores:
-                try:
-                    report.restored += self._restore_disabled(store, active_rules)
-                except Exception as exc:
-                    log_buffer.log('Cache', f'Restoring disabled rules failed: {type(exc).__name__}: {exc}')
-            for orig_id, mode, value in jobs:
-                try:
-                    self._apply_one(orig_id, mode, value, stores, report)
-                except Exception as exc:
-                    report.failed.append((orig_id, f'{type(exc).__name__}: {exc}'))
+                key = str(store.db_path)
+                self._index_meta[key] = store.build_index(
+                    self._index_meta.get(key), self._should_stop
+                )
+            # The packs come first: the assets below can take minutes to download,
+            # and a rejoin before the packs are stripped shows them all again
             if strip_texture_packs:
                 for store in stores:
+                    if self._should_stop():
+                        report.interrupted = True
+                        return report
                     try:
                         report.texturepack_maps_stripped += self._strip_texture_packs(store)
                     except Exception as exc:
                         report.failed.append(
                             (_TEXTUREPACK_TYPE_ID, f'TexturePack strip: {type(exc).__name__}: {exc}')
                         )
+            for orig_id, mode, value in jobs:
+                if self._should_stop():
+                    report.interrupted = True
+                    return report
+                try:
+                    self._apply_one(orig_id, mode, value, stores, report)
+                except Exception as exc:
+                    report.failed.append((orig_id, f'{type(exc).__name__}: {exc}'))
         finally:
             for store in stores:
                 store.close()
             self._ledger.save()
+            self._log_pass(report, idle=idle)
+        return report
 
+    def _log_pass(self, report: ApplyReport, *, idle: bool) -> None:
+        """Log what a pass did; with no rules enabled, only when it undid something."""
+        if idle:
+            if report.restored:
+                log_buffer.log(
+                    'Cache',
+                    f'Replacements off: put {report.restored} assets back; '
+                    'rejoin the game to see the originals',
+                )
+            if report.restore_failed:
+                log_buffer.log(
+                    'Cache', f'{report.restore_failed} assets could not be put back yet, retrying'
+                )
+            return
         log_buffer.log('Cache', f'Cache apply: {report.summary()}')
         self._log_failure_reasons(report)
-        return report
 
     def _log_failure_reasons(self, report: ApplyReport) -> None:
         """Log why assets failed, grouped by reason, when the reasons change."""
@@ -651,7 +708,7 @@ class CacheApplier:
                     report.failed.append((orig_id, problem or 'no body'))
                     return
                 if store.replace_entry_body(entry_id, body):
-                    self._ledger.note(store.db_path, entry_id, rule, entry.body, body)
+                    self._record_write(store, entry_id, rule, entry.body, body)
                     written += 1
         if written:
             report.applied.append(orig_id)
@@ -671,7 +728,7 @@ class CacheApplier:
         for store in stores:
             entry_id = store.find_entry_for_body(replacement)
             if entry_id is not None and not self._ledger.has(store.db_path, entry_id):
-                self._ledger.note(store.db_path, entry_id, rule, replacement, replacement)
+                self._record_write(store, entry_id, rule, replacement, replacement)
 
     def _strip_texture_packs(self, store: RbxStorage) -> int:
         """Make every cached TexturePack slot fail to load ("remove TexturePack").
@@ -690,6 +747,8 @@ class CacheApplier:
         broken = 0
         found = 0
         for content_hash in hashes:
+            if self._should_stop():
+                break
             for id_hex in store.find_ktx2_by_content_hash(content_hash):
                 found += 1
                 blob = store.read_blob(id_hex)
@@ -697,12 +756,11 @@ class CacheApplier:
                 if entry is None:
                     continue
                 if store.replace_entry_body(id_hex, _REMOVED_TEXTURE):
-                    self._ledger.note(
-                        store.db_path, id_hex, _TEXTUREPACK_RULE, entry.body, _REMOVED_TEXTURE
+                    self._record_write(
+                        store, id_hex, _TEXTUREPACK_RULE, entry.body, _REMOVED_TEXTURE
                     )
                     broken += 1
-        records = self._ledger.records(store.db_path).values()
-        removed = sum(1 for rec in records if rec.rule == _TEXTUREPACK_RULE)
+        removed = len(store.inline_entries_ending_with(_REMOVED_TEXTURE))
         note = (
             f'TexturePack: {len(urls)} map links cached, {len(hashes)} resolved to textures, '
             f'{found} cached texture packs matched, {removed} removed so far'
@@ -715,29 +773,102 @@ class CacheApplier:
             self._strip_note = note
         return broken
 
-    def _restore_disabled(self, store: RbxStorage, active_rules: set[str]) -> int:
-        """Undo entries whose rule is no longer enabled; return how many.
+    def _record_write(
+        self, store: RbxStorage, entry_id: str, rule: str, original: bytes, written: bytes
+    ) -> None:
+        """Record one overwritten entry on disk at once.
+
+        A pass can take minutes; if Fleasion closed before a save at its end,
+        nothing would know these entries are replaced and they would stay so.
+        """
+        self._ledger.note(store.db_path, entry_id, rule, original, written)
+        self._ledger.save()
+
+    def _undo_disabled(
+        self, stores: list[RbxStorage], active_rules: set[str], report: ApplyReport
+    ) -> None:
+        """Put back everything whose rule is off, recorded in the ledger or not."""
+        rules_changed = active_rules != self._settled_rules
+        for store in stores:
+            try:
+                self._restore_disabled(store, active_rules, report)
+                if rules_changed:
+                    report.restored += self._drop_unrecorded(store, active_rules)
+            except Exception as exc:
+                report.restore_failed += 1
+                log_buffer.log(
+                    'Cache', f'Restoring disabled rules failed: {type(exc).__name__}: {exc}'
+                )
+        if not report.restore_failed:
+            self._settled_rules = active_rules
+
+    def _restore_disabled(
+        self, store: RbxStorage, active_rules: set[str], report: ApplyReport
+    ) -> None:
+        """Undo recorded entries whose rule is no longer enabled.
 
         An entry is only touched while it still holds the body Fleasion wrote.
         It gets its saved original back, or is dropped when there is none so
-        Roblox downloads the asset again.
+        Roblox downloads the asset again. An entry that cannot be read or
+        written now keeps its record, so the next pass tries again.
         """
-        restored = 0
         for entry_id, rec in self._ledger.records(store.db_path).items():
             if rec.rule in active_rules:
                 continue
-            blob = store.read_blob(entry_id)
-            entry = parse_rbxh(blob) if blob else None
-            if entry is not None and fingerprint(entry.body) == (rec.written_md5, rec.written_size):
-                original = self._ledger.backup(store.db_path, entry_id) if rec.has_backup else None
-                if original is not None:
-                    done = store.replace_entry_body(entry_id, original)
-                else:
-                    done = store.delete_entry(entry_id)
-                if done:
-                    restored += 1
+            try:
+                blob = store.read_blob(entry_id)
+                if blob is None and store.is_unreadable(entry_id):
+                    report.restore_failed += 1
+                    continue
+                entry = parse_rbxh(blob) if blob else None
+                written = (rec.written_md5, rec.written_size)
+                if entry is not None and fingerprint(entry.body) == written:
+                    original = (
+                        self._ledger.backup(store.db_path, entry_id) if rec.has_backup else None
+                    )
+                    if original is not None:
+                        done = store.replace_entry_body(entry_id, original)
+                    else:
+                        done = store.delete_entry(entry_id)
+                    report.restored += int(done)
+            except (OSError, sqlite3.Error) as exc:
+                report.restore_failed += 1
+                log_buffer.log(
+                    'Cache', f'Could not restore {entry_id}: {type(exc).__name__}: {exc}'
+                )
+                continue
             self._ledger.forget(store.db_path, entry_id)
-        return restored
+
+    def _drop_unrecorded(self, store: RbxStorage, active_rules: set[str]) -> int:
+        """Drop removed assets that no ledger record covers; return how many.
+
+        Older versions wrote them without a record, or closed before saving it.
+        The blank body does not say which asset it replaced, so once any removal
+        rule goes off all of them are dropped: Roblox downloads the originals
+        again, and rules that are still on blank theirs again.
+        """
+        tails: list[tuple[bytes, int]] = []
+        if _TEXTUREPACK_RULE not in active_rules:
+            tails.append((_REMOVED_TEXTURE, 0))
+        turned_off = (self._settled_rules or set()) - active_rules
+        if any('|remove|' in rule for rule in turned_off) or not any(
+            '|remove|' in rule for rule in active_rules
+        ):
+            tails.extend((body, 0) for name in _BLANK_ASSETS if (body := _bundled_empty(name)))
+            solid = _solid_ktx2(bytes(_RGBA_PIXEL_BYTES))
+            if solid is not None:
+                # Any colour: only the single pixel at the end differs
+                tails.append((solid[:-_RGBA_PIXEL_BYTES], _RGBA_PIXEL_BYTES))
+        dropped = 0
+        for tail, trailing in tails:
+            for entry_id in store.inline_entries_ending_with(tail, trailing):
+                if self._ledger.has(store.db_path, entry_id):
+                    continue
+                blob = store.read_blob(entry_id)
+                entry = parse_rbxh(blob) if blob else None
+                if entry is not None and len(entry.body) == len(tail) + trailing:
+                    dropped += int(store.delete_entry(entry_id))
+        return dropped
 
     def _texturepack_content_hashes(self, urls: dict[str, str]) -> set[str]:
         """Map TexturePack CDN hashes to KTX2 contentHashes, remembering them.
@@ -745,33 +876,46 @@ class CacheApplier:
         The redirect URLs are signed and expire after about two days, so each
         resolution is stored on disk and reused for later passes.
         """
-        known = self._load_pack_hash_map()
-        changed = False
+        # A blank value is a failure an older version saved, not an answer
+        known = {k: v for k, v in self._load_pack_hash_map().items() if v}
+        pending: dict[str, str] = {}
         for cdn_hash, url in urls.items():
             if cdn_hash in known:
                 continue
-            if cdn_hash in self._pack_bad_links:
-                key = self._pack_bad_links[cdn_hash]
-                self._pack_fetch_problems[key] = self._pack_fetch_problems.get(key, 0) + 1
-                continue
-            data, status = self._http_get(url, with_place=False)
-            if data is None:
-                # An expired link (403/404/410) is refreshed by Roblox on the next load
-                key = f'HTTP {status}' if status else 'no response'
-                self._pack_fetch_problems[key] = self._pack_fetch_problems.get(key, 0) + 1
-                continue
-            body = _decompress_cdn_body(data)
-            if body[:12] != KTX2_MAGIC:
-                # Not remembered, so a later pass tries this link again
-                key = f'not a KTX2 texture ({body[:8]!r})'
-                self._pack_bad_links[cdn_hash] = key
-                self._pack_fetch_problems[key] = self._pack_fetch_problems.get(key, 0) + 1
-                continue
-            known[cdn_hash] = ktx2_kvd(body).get('contentHash', '')
-            changed = True
-        if changed:
-            self._save_pack_hash_map(known)
-        return {known[h] for h in urls if known.get(h)}
+            if url in self._pack_bad_links:
+                self._count_pack_problem(self._pack_bad_links[url])
+            else:
+                pending[cdn_hash] = url
+        if not pending:
+            return {known[h] for h in urls if h in known}
+        with ThreadPoolExecutor(_PACK_LINK_WORKERS) as pool:
+            results = pool.map(self._read_pack_link, pending.values())
+            for cdn_hash, (content_hash, problem, retry) in zip(pending, results, strict=True):
+                if content_hash:
+                    known[cdn_hash] = content_hash
+                elif problem:
+                    self._count_pack_problem(problem)
+                    if not retry:
+                        self._pack_bad_links[pending[cdn_hash]] = problem
+        self._save_pack_hash_map(known)
+        return {known[h] for h in urls if h in known}
+
+    def _count_pack_problem(self, problem: str) -> None:
+        self._pack_fetch_problems[problem] = self._pack_fetch_problems.get(problem, 0) + 1
+
+    def _read_pack_link(self, url: str) -> tuple[str, str, bool]:
+        """Read one TexturePack link; return (contentHash, problem, worth retrying)."""
+        if self._should_stop():
+            return '', '', True
+        data, status = self._http_get(url, with_place=False, with_login=False)
+        if data is None:
+            expired = status in _EXPIRED_LINK_STATUSES
+            return '', f'HTTP {status}' if status > 0 else 'no response', not expired
+        body = _decompress_cdn_body(data)
+        if body[:12] != KTX2_MAGIC:
+            return '', f'not a KTX2 texture ({body[:8]!r})', False
+        content_hash = ktx2_kvd(body).get('contentHash', '')
+        return content_hash, '' if content_hash else 'texture without contentHash', False
 
     @staticmethod
     def _load_pack_hash_map() -> dict[str, str]:

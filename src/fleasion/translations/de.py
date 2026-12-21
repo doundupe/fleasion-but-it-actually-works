@@ -1778,7 +1778,7 @@ GERMAN: dict[str, str] = {
     'ui.gui.settings_tab.system_proxy': 'System-Proxy',
     'ui.gui.settings_tab.token_import_failed': 'Token-Import fehlgeschlagen',
     'ui.gui.settings_tab.token_imported': 'Token importiert',
-    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Durch das Deaktivieren der Proxy-Funktionen werden Ersetzungen, Asset-Erfassung, Subplace-Beitritt, erneuter Beitritt zu reservierten Servern und die Subplace-Sperrliste gestoppt, da sie vom lokalen Proxy abhängen. Fortfahren?',
+    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Durch das Deaktivieren der Proxy-Funktionen werden Ersetzungen, Asset-Erfassung, Subplace-Beitritt, erneuter Beitritt zu reservierten Servern und die Subplace-Sperrliste gestoppt, da sie vom lokalen Proxy abhängen. Ersetzte Assets werden wiederhergestellt; tritt dem Spiel erneut bei, um die Originale zu sehen. Fortfahren?',
     'ui.gui.settings_tab.unable_to_detect_linux_roblox_clients': 'Linux-Roblox-Clients konnten nicht erkannt werden.',
     'ui.gui.settings_tab.upstream_transport': 'Upstream-Transport',
     'ui.gui.settings_tab.value_is_currently_the_only_supported_linux': '{value0} ist derzeit der einzige unterstützte Linux-Client.',

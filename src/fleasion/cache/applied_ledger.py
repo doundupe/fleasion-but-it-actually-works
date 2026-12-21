@@ -92,9 +92,10 @@ class AppliedLedger:
         }
         try:
             self._root.mkdir(parents=True, exist_ok=True)
-            self._index_path.write_text(
-                json.dumps(data, indent=1, sort_keys=True), encoding='utf-8'
-            )
+            # Swapped in whole, so a crash never leaves a half-written ledger
+            partial = self._index_path.with_suffix('.tmp')
+            partial.write_text(json.dumps(data, indent=1, sort_keys=True), encoding='utf-8')
+            partial.replace(self._index_path)
             self._dirty = False
         except OSError as exc:
             log_buffer.log('Cache', f'Could not save the replacement ledger: {exc}')

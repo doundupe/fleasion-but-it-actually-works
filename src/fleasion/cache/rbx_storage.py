@@ -39,6 +39,10 @@ import struct
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # The XXH32 seed Roblox uses for the RBXH header/body checksums. Recovered by
 # brute force and verified against a live 0.751 cache (every non-empty
@@ -51,7 +55,12 @@ MAGIC = b'RBXH'
 # the DB and spills larger ones to a file. rbxcache uses 7000 as the threshold.
 INLINE_MAX = 7000
 REDIRECT_CATEGORY = 11
-_CDN_URL_RE = re.compile(rb'(https://[a-z0-9.-]+\.roblox\.com/v1/bytes/sc\d+/([0-9a-f]{32})[^\x00\s]*)')
+# Roblox picks the CDN per user and region, e.g. contentdelivery.roblox.com/v1/bytes
+# or fts.rbxcdn.com/v2, so any of its hosts counts; the path ends in the content hash
+_CDN_URL_RE = re.compile(
+    r'https://(?:[a-z0-9-]+\.)+(?:roblox|rbxcdn)\.com/(?:[^?\s]*/)?([^/?\s]+)(?:\?\S*)?',
+    re.IGNORECASE,
+)
 
 # HTTP status that marks a real cached body (not a redirect/placeholder).
 _HTTP_OK = 200
@@ -314,6 +323,22 @@ class RbxStorage:
     def _blob_path(self, id_hex: str) -> Path:
         return self.blob_dir / id_hex[:2] / id_hex
 
+    def is_unreadable(self, id_hex: str) -> bool:
+        """True when an entry's blob file exists but cannot be read right now."""
+        return self._blob_path(id_hex).is_file() and self.read_blob(id_hex) is None
+
+    def inline_entries_ending_with(self, tail: bytes, trailing: int = 0) -> list[str]:
+        """Ids of inline entries that end with ``tail`` plus ``trailing`` more bytes.
+
+        SQLite does the comparison, so this needs no content index.
+        """
+        assert self._con is not None
+        rows = self._con.execute(
+            'SELECT id FROM files WHERE content IS NOT NULL AND substr(content, ?, ?) = ?',
+            (-(len(tail) + trailing), len(tail), tail),
+        )
+        return [bytes(raw_id).hex() for (raw_id,) in rows]
+
     def read_blob(self, id_hex: str) -> bytes | None:
         """Return the full RBXH blob for an entry id (inline or file-backed)."""
         assert self._con is not None
@@ -362,13 +387,16 @@ class RbxStorage:
         ).fetchone()
         return row is not None
 
-    def build_index(self, prior: dict | None = None) -> dict:
+    def build_index(
+        self, prior: dict | None = None, should_stop: Callable[[], bool] | None = None
+    ) -> dict:
         """Build the indexes used to locate assets by content.
 
         Returns per-entry metadata; pass it back as ``prior`` on the next call
         (on a fresh instance) to re-read only entries whose stored size or blob
         file changed. Reading a whole multi-hundred-MB cache every pass would
-        otherwise thrash the disk while the game is running.
+        otherwise thrash the disk while the game is running. ``should_stop`` ends
+        the build early; what was read so far is still returned.
         """
         assert self._con is not None
         prior = prior or {}
@@ -392,6 +420,9 @@ class RbxStorage:
             if cached is not None and cached[0] == stamp:
                 info = cached[1]
             else:
+                if should_stop is not None and should_stop():
+                    meta = {**prior, **meta}
+                    break
                 info = None
                 blob = self.read_blob(id_hex)
                 entry = parse_rbxh(blob) if blob else None
@@ -515,9 +546,10 @@ class RbxStorage:
             blob = bytes(content)
             if marker not in blob:
                 continue
-            match = _CDN_URL_RE.search(blob)
+            entry = parse_rbxh(blob)
+            match = _CDN_URL_RE.fullmatch(entry.url) if entry is not None else None
             if match is not None:
-                urls[match.group(2).decode()] = match.group(1).decode()
+                urls[match.group(1).lower()] = match.group(0)
         return urls
 
     def ktx2_entries(self) -> dict[str, dict[str, str]]:

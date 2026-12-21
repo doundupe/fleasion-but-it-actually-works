@@ -20,6 +20,9 @@ from pathlib import Path
 from ..utils import log_buffer
 from .cache_applier import ApplyReport, CacheApplier
 
+# How often a running pass checks whether the rules changed under it
+_RULE_CHECK_SECONDS = 0.5
+
 
 class CacheReplacementService:
     """Apply replacements once, then re-apply when the cache changes.
@@ -52,6 +55,10 @@ class CacheReplacementService:
         self._lock = threading.Lock()
         self._last_report: ApplyReport | None = None
         self._last_pass_at = 0.0
+        # Rules the current pass is applying, and when they were last compared
+        self._pass_rules: int | None = None
+        self._rules_checked_at = 0.0
+        self._outdated = False
 
     # -- lifecycle -------------------------------------------------------- #
 
@@ -119,19 +126,32 @@ class CacheReplacementService:
             tuple(sorted(map(repr, local.items()))),
         ))
 
+    def _pass_outdated(self) -> bool:
+        """True when a running pass should end: Fleasion is closing or a rule changed."""
+        if self._outdated or self._stop.is_set():
+            return True
+        now = time.monotonic()
+        if now - self._rules_checked_at < _RULE_CHECK_SECONDS:
+            return False
+        self._rules_checked_at = now
+        # Stays set until the next pass, so every loop of this one ends
+        self._outdated = self._rules_signature() != self._pass_rules
+        return self._outdated
+
     def _run(self) -> None:
         applier = CacheApplier(self._config_manager, self._cookie_provider)
         last_sig: dict[str, tuple[float, int]] = {}
         last_rules = self._rules_signature()
         # Apply once at startup regardless of current cache state.
-        self._apply(applier)
+        retry = self._apply(applier, last_rules)
         last_sig = self._signatures()
 
         while not self._stop.is_set():
             self._wake.wait(timeout=self._poll_interval)
             if self._stop.is_set():
                 break
-            forced = self._wake.is_set()
+            gap_elapsed = time.monotonic() - self._last_pass_at >= self._min_pass_gap
+            forced = self._wake.is_set() or (retry and gap_elapsed)
             self._wake.clear()
             # A rule toggled or edited takes effect at once, even with Roblox closed
             rules = self._rules_signature()
@@ -141,25 +161,31 @@ class CacheReplacementService:
             sig = self._signatures()
             if not forced and sig == last_sig:
                 continue
-            if not forced:
-                wait = self._min_pass_gap - (time.monotonic() - self._last_pass_at)
-                if wait > 0 and self._stop.wait(timeout=wait):
-                    break
-            self._apply(applier)
+            if not forced and not gap_elapsed:
+                # Keep polling meanwhile, so a toggle never waits for the gap
+                continue
+            retry = self._apply(applier, rules)
             # Re-read signatures: our own writes changed the cache file, and
             # we must not treat that as Roblox's next change.
             last_sig = self._signatures()
 
-    def _apply(self, applier: CacheApplier) -> None:
-        self._last_pass_at = time.monotonic()
+    def _apply(self, applier: CacheApplier, rules: int | None) -> bool:
+        """Run one pass; return True when it has to be tried again."""
+        self._last_pass_at = self._rules_checked_at = time.monotonic()
+        self._pass_rules = rules
+        self._outdated = False
         try:
-            report = applier.apply()
+            report = applier.apply(self._pass_outdated)
         except Exception as exc:
             log_buffer.log('Cache', f'Cache apply pass failed: {type(exc).__name__}: {exc}')
-            return
+            return True
+        if report.interrupted:
+            # The next pass starts at once with the new rules
+            self._wake.set()
         self._last_report = report
         if self._on_report is not None:
             try:
                 self._on_report(report)
             except Exception:
                 pass
+        return report.restore_failed > 0

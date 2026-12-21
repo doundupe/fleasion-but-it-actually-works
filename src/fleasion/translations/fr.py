@@ -1778,7 +1778,7 @@ FRENCH: dict[str, str] = {
     'ui.gui.settings_tab.system_proxy': 'Proxy système',
     'ui.gui.settings_tab.token_import_failed': 'Échec de l’importation du jeton',
     'ui.gui.settings_tab.token_imported': 'Jeton importé',
-    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Désactiver les fonctions de proxy arrêtera Remplacements, Analyseur, Rejoindre un sous-lieu, Rejoindre de nouveau un serveur réservé et Liste noire des sous-lieux, car ces fonctions dépendent du proxy local. Continuer ?',
+    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Désactiver les fonctions de proxy arrêtera Remplacements, Analyseur, Rejoindre un sous-lieu, Rejoindre de nouveau un serveur réservé et Liste noire des sous-lieux, car ces fonctions dépendent du proxy local. Les ressources remplacées sont restaurées ; rejoignez à nouveau le jeu pour voir les originaux. Continuer ?',
     'ui.gui.settings_tab.unable_to_detect_linux_roblox_clients': 'Impossible de détecter les clients Roblox Linux.',
     'ui.gui.settings_tab.upstream_transport': 'Transport en amont',
     'ui.gui.settings_tab.value_is_currently_the_only_supported_linux': '{value0} est actuellement le seul client Linux pris en charge.',

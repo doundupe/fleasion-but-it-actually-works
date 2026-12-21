@@ -1778,7 +1778,7 @@ RUSSIAN: dict[str, str] = {
     'ui.gui.settings_tab.system_proxy': 'Системный прокси',
     'ui.gui.settings_tab.token_import_failed': 'Сбой импорта токена',
     'ui.gui.settings_tab.token_imported': 'Токен импортирован',
-    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Отключение функций прокси остановит «Замену», «Экстрактор», подключение к подплейсам, повторный вход на зарезервированный сервер и чёрный список подплейсов, поскольку они зависят от локального прокси. Продолжить?',
+    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Отключение функций прокси остановит «Замену», «Экстрактор», подключение к подплейсам, повторный вход на зарезервированный сервер и чёрный список подплейсов, поскольку они зависят от локального прокси. Заменённые ресурсы будут восстановлены; перезайдите в игру, чтобы увидеть оригиналы. Продолжить?',
     'ui.gui.settings_tab.unable_to_detect_linux_roblox_clients': 'Не удалось обнаружить клиенты Roblox для Linux.',
     'ui.gui.settings_tab.upstream_transport': 'Вышестоящий транспорт',
     'ui.gui.settings_tab.value_is_currently_the_only_supported_linux': 'В настоящее время {value0} — единственный поддерживаемый клиент Linux.',

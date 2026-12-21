@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping
+from urllib.parse import urlsplit
 
 from .linux_clients import SOBER_CLIENT, LinuxClientInstallation
 from .logging import log_buffer
@@ -1432,6 +1433,13 @@ def discover_browser_roblosecurity(
                 return cookie, source
 
     return None, ''
+
+
+def is_roblox_url(url: str) -> bool:
+    """True for an HTTPS URL on roblox.com, the only place the login may be sent."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or '').lower()
+    return parsed.scheme == 'https' and (host == 'roblox.com' or host.endswith('.roblox.com'))
 
 
 def get_roblosecurity(

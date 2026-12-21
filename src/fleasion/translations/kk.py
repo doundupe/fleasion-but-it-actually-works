@@ -1778,7 +1778,7 @@ KAZAKH: dict[str, str] = {
     'ui.gui.settings_tab.system_proxy': 'Жүйелік прокси',
     'ui.gui.settings_tab.token_import_failed': 'Токенді импорттау сәтсіз аяқталды',
     'ui.gui.settings_tab.token_imported': 'Токен импортталды',
-    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Прокси мүмкіндіктерін өшіру Алмастырғышты, Жинағышты, Subplace қосқышын, Резервтелген серверге қайта қосылуды және Subplace қара тізімін тоқтатады, себебі олар жергілікті проксиге тәуелді. Жалғастыру керек пе?',
+    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Прокси мүмкіндіктерін өшіру Алмастырғышты, Жинағышты, Subplace қосқышын, Резервтелген серверге қайта қосылуды және Subplace қара тізімін тоқтатады, себебі олар жергілікті проксиге тәуелді. Алмастырылған ресурстар қалпына келтіріледі; түпнұсқаларын көру үшін ойынға қайта кіріңіз. Жалғастыру керек пе?',
     'ui.gui.settings_tab.unable_to_detect_linux_roblox_clients': 'Linux Roblox клиенттерін анықтау мүмкін болмады.',
     'ui.gui.settings_tab.upstream_transport': 'Жоғарғы ағын тасымалы',
     'ui.gui.settings_tab.value_is_currently_the_only_supported_linux': 'Қазіргі уақытта {value0} — қолдау көрсетілетін жалғыз Linux клиенті.',

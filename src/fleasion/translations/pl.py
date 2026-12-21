@@ -1778,7 +1778,7 @@ POLISH: dict[str, str] = {
     'ui.gui.settings_tab.system_proxy': 'Proxy systemowe',
     'ui.gui.settings_tab.token_import_failed': 'Import tokenu nie powiódł się',
     'ui.gui.settings_tab.token_imported': 'Token zaimportowany',
-    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Wyłączenie funkcji proxy zatrzyma Replacer, Scraper, narzędzie do łączenia z podmiejscami, ponowne dołączanie do serwera zarezerwowanego oraz czarną listę podmiejsc, ponieważ funkcje te korzystają z lokalnego proxy. Kontynuować?',
+    'ui.gui.settings_tab.turning_off_proxy_features_will_stop_the': 'Wyłączenie funkcji proxy zatrzyma Replacer, Scraper, narzędzie do łączenia z podmiejscami, ponowne dołączanie do serwera zarezerwowanego oraz czarną listę podmiejsc, ponieważ funkcje te korzystają z lokalnego proxy. Podmienione zasoby zostaną przywrócone; dołącz ponownie do gry, aby zobaczyć oryginały. Kontynuować?',
     'ui.gui.settings_tab.unable_to_detect_linux_roblox_clients': 'Nie można wykryć klientów Roblox dla Linux.',
     'ui.gui.settings_tab.upstream_transport': 'Transport nadrzędny',
     'ui.gui.settings_tab.value_is_currently_the_only_supported_linux': '{value0} jest obecnie jedynym obsługiwanym klientem dla Linux.',
