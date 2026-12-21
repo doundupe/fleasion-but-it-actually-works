@@ -95,3 +95,20 @@ def test_config_flags_apply_merge_and_restore(tmp_path: Path) -> None:
     # Disabling the config puts the user's own file back
     assert manager.set_config_fast_flags({}) is True
     assert _settings(roblox_dir) == original
+
+
+def test_flags_already_in_the_file_go_off_with_the_config(tmp_path: Path) -> None:
+    roblox_dir = tmp_path / 'Roblox' / 'Versions' / 'version-1'
+    (roblox_dir / 'ClientSettings').mkdir(parents=True)
+    # The config's flags copied in by hand, next to the user's own
+    by_hand = {VOXEL: True, MSAA: '2', 'FFlagUserOwnFlag': 'True'}
+    (roblox_dir / 'ClientSettings' / 'ClientAppSettings.json').write_text(
+        json.dumps(by_hand), encoding='utf-8'
+    )
+    manager = _bare_manager(tmp_path, roblox_dir)
+
+    assert manager.set_config_fast_flags({VOXEL: 'True', MSAA: '4'}) is True
+    assert manager.set_config_fast_flags({}) is True
+
+    # A different value was the user's choice, so it stays
+    assert _settings(roblox_dir) == {MSAA: '2', 'FFlagUserOwnFlag': 'True'}

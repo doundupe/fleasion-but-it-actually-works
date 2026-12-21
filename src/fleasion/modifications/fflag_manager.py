@@ -198,6 +198,7 @@ class FastFlagManager:
                     if dst.exists() and not stash.exists():
                         stash.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(dst, stash)
+                    self._drop_config_flags(stash)
 
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     _clear_read_only(dst)
@@ -260,6 +261,30 @@ class FastFlagManager:
         log_buffer.log('FastFlags', message)
         self.sync_launchers(flags)
         return failed_dirs
+
+    def _drop_config_flags(self, stash: Path) -> None:
+        """Take the enabled configs' flags out of a saved original.
+
+        A flag that was already in Roblox's file with the config's own value,
+        for example copied in by hand, belongs to the config from now on.
+        Restoring it would leave its effect on after the config is turned off.
+        """
+        if not self.config_flags or not stash.exists():
+            return
+        try:
+            original = json.loads(stash.read_text(encoding='utf-8-sig'))
+        except OSError, ValueError:
+            return
+        if not isinstance(original, dict):
+            return
+        kept = {
+            name: value
+            for name, value in original.items()
+            if str(value).lower() != self.config_flags.get(name, '').lower()
+        }
+        if len(kept) != len(original):
+            _clear_read_only(stash)
+            stash.write_text(json.dumps(kept, indent=2), encoding='utf-8')
 
     def sync_launchers(self, flags: dict[str, str]) -> list[str]:
         """Put *flags* in each custom launcher's own FastFlag store.
