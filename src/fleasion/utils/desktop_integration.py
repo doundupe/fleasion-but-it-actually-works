@@ -52,6 +52,14 @@ def _find_project_root() -> Path | None:
     return None
 
 
+def _windowless_uv(uv: Path) -> Path:
+    """Return the uv that opens no terminal window, if it is installed next to uv."""
+    if sys.platform != 'win32':
+        return uv
+    windowless = uv.with_name('uvw.exe')
+    return windowless if windowless.is_file() else uv
+
+
 def _launch_command() -> tuple[list[str], Path | None, dict[str, str]]:
     if getattr(sys, 'frozen', False):
         executable = Path(sys.executable)
@@ -61,7 +69,7 @@ def _launch_command() -> tuple[list[str], Path | None, dict[str, str]]:
     uv = shutil.which('uv') or shutil.which('uv.exe')
     if project is not None and uv:
         return (
-            [str(Path(uv).resolve()), '--project', str(project), 'run', 'fleasion'],
+            [str(_windowless_uv(Path(uv).resolve())), '--project', str(project), 'run', 'fleasion'],
             project,
             {},
         )
