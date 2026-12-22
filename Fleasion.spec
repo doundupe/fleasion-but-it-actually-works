@@ -284,6 +284,7 @@ datas: list[CollectionEntry] = [
     ('src/fleasion/modifications/bundled/empty.ogg', 'fleasion/modifications/bundled'),
     ('src/fleasion/modifications/bundled/empty.mesh', 'fleasion/modifications/bundled'),
     ('src/fleasion/modifications/bundled/empty.tex', 'fleasion/modifications/bundled'),
+    ('src/fleasion/modifications/bundled/skies', 'fleasion/modifications/bundled/skies'),
 ]
 datas.extend(copy_metadata('fleasion'))
 binaries: list[CollectionEntry] = []

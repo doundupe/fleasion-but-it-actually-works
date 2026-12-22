@@ -98,6 +98,8 @@ _REPLACEMENTS_DIR = APP_CACHE_DIR / 'replacements'
 # Overwritten entries and their original bodies, for undoing disabled rules
 _LEDGER_DIR = APP_CACHE_DIR / 'applied'
 _TEXTUREPACK_RULE = 'texturepack:remove'
+# Rules whose replacement is a file on this PC
+_FILE_MODES = frozenset({'local', 'sky'})
 
 # Bundled bodies that removal rules write over an asset
 _BLANK_ASSETS = ('empty.mesh', 'empty.ogg', 'empty.mp3', 'empty.tex')
@@ -506,7 +508,7 @@ class CacheApplier:
         # tries again, as the connection or the file may be back by then
         if cache_key in self._repl_failed:
             return None
-        if mode == 'local':
+        if mode in _FILE_MODES:
             data = self._read_local(str(value))
         else:
             data = self._downloads.load(cache_key)
@@ -574,6 +576,15 @@ class CacheApplier:
 
     # -- rule gathering -------------------------------------------------- #
 
+    def _sky_images(self) -> dict[int, str]:
+        """Return the files that replace games' own sky images, if a sky is chosen."""
+        name = getattr(self.config_manager, 'custom_sky', '')
+        if not name or not getattr(self.config_manager, 'custom_sky_in_games', False):
+            return {}
+        from ..modifications.sky import game_sky_replacements
+
+        return game_sky_replacements(name)
+
     def _concrete_jobs(self):
         """Flatten enabled rules into jobs.
 
@@ -591,26 +602,40 @@ class CacheApplier:
         self._volumes = get_volumes() if callable(get_volumes) else {}
         skipped: list[tuple[object, str]] = []
         strip_texture_packs = False
+        # Picked by the player, so it wins over what a config does to a sky
+        sky = self._sky_images()
+        jobs.extend((asset_id, 'sky', path) for asset_id, path in sky.items())
 
         def _is_concrete(key) -> bool:
             return isinstance(key, int) and key > _RESERVED_ASSET_TYPE_ID_MAX
 
+        def _is_sky(key) -> bool:
+            return isinstance(key, int) and key in sky
+
         for key, target in replacements.items():
+            if _is_sky(key):
+                continue
             if _is_concrete(key):
                 jobs.append((key, 'id', int(target)))
             else:
                 skipped.append((key, 'type/slot selector'))
         for key, url in cdn.items():
+            if _is_sky(key):
+                continue
             if _is_concrete(key):
                 jobs.append((key, 'cdn', url))
             else:
                 skipped.append((key, 'type/slot selector'))
         for key, path in local.items():
+            if _is_sky(key):
+                continue
             if _is_concrete(key):
                 jobs.append((key, 'local', path))
             else:
                 skipped.append((key, 'type/slot selector'))
         for key in removals:
+            if _is_sky(key):
+                continue
             if _is_concrete(key):
                 jobs.append((key, 'remove', None))
             elif key in _TEXTUREPACK_KEYS:
@@ -826,9 +851,14 @@ class CacheApplier:
         """
         self._place_jobs(jobs, stores, report)
         # There is nothing to put in the entries of a rule whose file is missing
-        usable = [job for job in jobs if job[1] != 'local' or Path(str(job[2])).is_file()]
+        usable = [job for job in jobs if job[1] not in _FILE_MODES or Path(str(job[2])).is_file()]
         changed = self._rows.look_up((orig for orig, _, _ in usable), self._should_stop)
         self._place_jobs([job for job in jobs if job[0] in changed], stores, report)
+
+    def _job_rows(self, orig_id: int, mode: str) -> dict[str, str]:
+        """Return the entries a job fills; Roblox loads skies as the plain image only."""
+        rows = self._rows.rows(orig_id)
+        return {row: kind for row, kind in rows.items() if kind == RAW} if mode == 'sky' else rows
 
     def _place_jobs(
         self, jobs: list[tuple[int, str, object]], stores: list[RbxStorage], report: ApplyReport
@@ -867,7 +897,7 @@ class CacheApplier:
                 filled = [
                     self._write_row(store, row, kind, (orig_id, mode, rule), replacement, report)
                     for store in stores
-                    for row, kind in self._rows.rows(orig_id).items()
+                    for row, kind in self._job_rows(orig_id, mode).items()
                 ]
             except (OSError, sqlite3.Error, _UnplaceableError) as exc:
                 log_buffer.log('Cache', f'Could not fill the entries of {orig_id}: {exc}')
@@ -883,7 +913,7 @@ class CacheApplier:
             return False
         rule = self._job_rule(orig_id, mode, value)
         for store in stores:
-            for row in self._rows.rows(orig_id):
+            for row in self._job_rows(orig_id, mode):
                 rec = self._ledger.record(store.db_path, row)
                 blob = store.read_blob(row) if rec is not None and rec.rule == rule else None
                 entry = parse_rbxh(blob) if blob else None
@@ -957,7 +987,7 @@ class CacheApplier:
         if (
             placed
             and self._rows.is_current(orig_id)
-            and set(self._rows.rows(orig_id).values()) == {RAW}
+            and (mode == 'sky' or set(self._rows.rows(orig_id).values()) == {RAW})
         ):
             # Sounds and plain images are only ever cached as the uploaded file
             report.applied.append(orig_id)

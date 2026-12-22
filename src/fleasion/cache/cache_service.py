@@ -129,6 +129,8 @@ class CacheReplacementService:
             return None
         return hash((
             bool(getattr(self._config_manager, 'proxy_features_enabled', True)),
+            getattr(self._config_manager, 'custom_sky', ''),
+            bool(getattr(self._config_manager, 'custom_sky_in_games', False)),
             tuple(sorted(volumes.items())),
             tuple(sorted(map(repr, replacements.items()))),
             tuple(sorted(map(repr, removals))),

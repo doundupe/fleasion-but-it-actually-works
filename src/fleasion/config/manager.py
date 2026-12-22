@@ -266,6 +266,9 @@ DEFAULT_SETTINGS = {
     'auto_delete_cache_on_exit': True,
     'clear_cache_on_launch': True,
     'proxy_features_enabled': True,
+    # Name of the custom sky, empty for the normal one
+    'custom_sky': '',
+    'custom_sky_in_games': True,
     'proxy_mode': 'env',
     # Linux client selection is registry-backed. Sober is the only registered
     # implementation today; ``auto`` leaves room for future backends.
@@ -890,6 +893,28 @@ class ConfigManager:
     def proxy_features_enabled(self, value: bool):
         """Set proxy feature toggle."""
         self.settings['proxy_features_enabled'] = value
+        self._save_settings()
+
+    @property
+    def custom_sky(self) -> str:
+        """Get the name of the custom sky, empty for the normal one."""
+        return str(self.settings.get('custom_sky') or '')
+
+    @custom_sky.setter
+    def custom_sky(self, value: str):
+        """Set the custom sky."""
+        self.settings['custom_sky'] = value
+        self._save_settings()
+
+    @property
+    def custom_sky_in_games(self) -> bool:
+        """Get whether the custom sky also replaces the skies games set themselves."""
+        return bool(self.settings.get('custom_sky_in_games', True))
+
+    @custom_sky_in_games.setter
+    def custom_sky_in_games(self, value: bool):
+        """Set whether the custom sky also replaces the skies games set themselves."""
+        self.settings['custom_sky_in_games'] = value
         self._save_settings()
 
     @property

@@ -68,11 +68,13 @@ from ..modifications.platform_targets import (
     read_current_platform_original_asset,
     target_path_for_current_platform,
 )
+from ..modifications.sky import is_sky_file, sky_faces
 from ..modifications.stash_paths import resource_stash_dir
 from ..utils import APP_CACHE_DIR, log_buffer, open_folder
 from ..utils.http import http_get
 from ..utils.threading import run_in_thread
 from .file_drop import FileDropLineEdit, local_file_path_example
+from .sky_picker import SkyPicker
 from .theme import ThemeManager
 
 # Built-in entry definitions
@@ -1080,6 +1082,14 @@ class ModRowWidget(QWidget):
         self._apply_source(source_type, source_value)
         display = source_value if source_type in ('local_file', 'asset_id', 'bundled') else ''
         self._set_source_text_silent(display)
+
+    def source_text(self) -> str:
+        """Return the source this row shows."""
+        return self._get_source_display_text()
+
+    def reset_source(self) -> None:
+        """Put the original file back."""
+        self._on_reset()
 
     # Inline source editing
 
@@ -4290,6 +4300,10 @@ class ModificationsTab(QWidget):
             tr('modifications.section.default_skyboxes'), expanded=True
         )
 
+        self._sky_picker = SkyPicker(self._config_manager)
+        self._sky_picker.sky_chosen.connect(self._on_sky_chosen)
+        sky_section.add_widget(self._sky_picker)
+
         # "Apply to All Sky Faces" button
         apply_all_btn = QPushButton(tr('ui.gui.modifications_tab.apply_to_all_sky_faces'))
         _ensure_text_width(apply_all_btn, 180)
@@ -4575,6 +4589,18 @@ class ModificationsTab(QWidget):
             self._row_widgets[target] = row
 
     # Section: Skybox — Apply to All
+
+    def _on_sky_chosen(self, name: str) -> None:
+        """Put the chosen sky on the default sky's files, or put those back."""
+        faces = sky_faces(name)
+        for _, target in SKYBOX_FACES:
+            row = self._row_widgets[target]
+            face = target.removesuffix('.tex')[-2:]
+            if face in faces:
+                row.apply_source_external('local_file', str(faces[face]))
+            elif is_sky_file(row.source_text()):
+                # Files the player set by hand stay
+                row.reset_source()
 
     def _on_apply_all_sky(self):
         path, _ = QFileDialog.getOpenFileName(

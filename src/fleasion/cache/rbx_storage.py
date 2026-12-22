@@ -43,6 +43,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import xxhash
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -70,57 +72,12 @@ _HTTP_OK = 200
 _RBXH_VERSION = 2
 
 
-# --------------------------------------------------------------------------- #
-# XXH32 (pure Python so the packaged app needs no native dependency).          #
-# --------------------------------------------------------------------------- #
-
-_P1 = 0x9E3779B1
-_P2 = 0x85EBCA77
-_P3 = 0xC2B2AE3D
-_P4 = 0x27D4EB2F
-_P5 = 0x165667B1
 _MASK = 0xFFFFFFFF
-
-
-def _rotl(x: int, r: int) -> int:
-    x &= _MASK
-    return ((x << r) | (x >> (32 - r))) & _MASK
 
 
 def xxh32(data: bytes, seed: int = RBXH_XXH32_SEED) -> int:
     """Return the 32-bit XXH32 digest of ``data`` with ``seed``."""
-    n = len(data)
-    i = 0
-    if n >= 16:
-        v1 = (seed + _P1 + _P2) & _MASK
-        v2 = (seed + _P2) & _MASK
-        v3 = seed & _MASK
-        v4 = (seed - _P1) & _MASK
-        limit = n - 16
-        while i <= limit:
-            v1 = (_rotl((v1 + struct.unpack_from('<I', data, i)[0] * _P2) & _MASK, 13) * _P1) & _MASK
-            v2 = (_rotl((v2 + struct.unpack_from('<I', data, i + 4)[0] * _P2) & _MASK, 13) * _P1) & _MASK
-            v3 = (_rotl((v3 + struct.unpack_from('<I', data, i + 8)[0] * _P2) & _MASK, 13) * _P1) & _MASK
-            v4 = (_rotl((v4 + struct.unpack_from('<I', data, i + 12)[0] * _P2) & _MASK, 13) * _P1) & _MASK
-            i += 16
-        h = (_rotl(v1, 1) + _rotl(v2, 7) + _rotl(v3, 12) + _rotl(v4, 18)) & _MASK
-    else:
-        h = (seed + _P5) & _MASK
-    h = (h + n) & _MASK
-    while i + 4 <= n:
-        h = (h + struct.unpack_from('<I', data, i)[0] * _P3) & _MASK
-        h = (_rotl(h, 17) * _P4) & _MASK
-        i += 4
-    while i < n:
-        h = (h + data[i] * _P5) & _MASK
-        h = (_rotl(h, 11) * _P1) & _MASK
-        i += 1
-    h ^= h >> 15
-    h = (h * _P2) & _MASK
-    h ^= h >> 13
-    h = (h * _P3) & _MASK
-    h ^= h >> 16
-    return h & _MASK
+    return xxhash.xxh32_intdigest(data, seed)
 
 
 def rbxh_checksum(data: bytes) -> int:
