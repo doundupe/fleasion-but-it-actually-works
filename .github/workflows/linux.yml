@@ -109,5 +109,5 @@ jobs:
           path: |
             out/Fleasion-v${{ steps.version.outputs.artifact_version }}-Linux
             out/Fleasion-v${{ steps.version.outputs.artifact_version }}-Linux.sha256
-          archive: false
+          archive: true
           if-no-files-found: error
