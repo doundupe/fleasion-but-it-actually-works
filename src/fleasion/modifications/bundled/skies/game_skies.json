@@ -1,5 +1,5 @@
 {
- "comment": "Sky images of games, by the face they are shown on. An image used on several sides is listed once.",
+ "comment": "Sky images of games, by the face they are shown on. one_side lists those of skies with the same image on all four sides, which is listed once, as ft.",
  "faces": {
   "bk": [
    144933338,
@@ -91,5 +91,19 @@
    9544547398,
    15063353447
   ]
- }
+ },
+ "one_side": [
+  91457980,
+  91458002,
+  91458024,
+  159005370,
+  159006363,
+  858422412,
+  5099350793,
+  5099350794,
+  5099350829,
+  6412503613,
+  6444884337,
+  6444884785
+ ]
 }

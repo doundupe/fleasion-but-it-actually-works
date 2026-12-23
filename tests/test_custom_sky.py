@@ -160,6 +160,40 @@ def test_game_skies_get_the_matching_side() -> None:
     assert jobs[GAME_SKY_BACK] == ('sky', str(sky.sky_faces('aurora')['bk']))
 
 
+@pytest.mark.parametrize('name', ['aurora', 'vaporwave', 'blue_sky', 'red_nebula'])
+def test_one_picture_on_all_sides_joins_up(name: str) -> None:
+    faces = sky.one_side_faces(name)
+    front, up, down = (
+        np.asarray(Image.open(faces[face]), dtype=float) for face in ('ft', 'up', 'dn')
+    )
+
+    # Each edge of the top and bottom, in the order the side runs
+    joins = {
+        'side': (front[:, -1], front[:, 0]),
+        'up front': (front[0], up[::-1, -1]),
+        'up left': (front[0], up[0, ::-1]),
+        'up back': (front[0], up[:, 0]),
+        'up right': (front[0], up[-1]),
+        'down front': (front[-1], down[:, -1]),
+        'down left': (front[-1], down[-1, ::-1]),
+        'down back': (front[-1], down[::-1, 0]),
+        'down right': (front[-1], down[0]),
+    }
+    for place, (one, other) in joins.items():
+        assert np.abs(one - other).mean() < 8, place
+
+
+def test_games_with_one_side_image_get_the_joined_one() -> None:
+    replacements = sky.game_sky_replacements('aurora')
+    joined, normal = sky.one_side_faces('aurora'), sky.sky_faces('aurora')
+
+    assert joined['ft'] != normal['ft']
+    assert replacements[159005370] == str(joined['ft'])
+    assert replacements[159006363] == str(joined['up'])
+    assert replacements[858422412] == str(joined['dn'])
+    assert replacements[151165224] == str(normal['ft'])
+
+
 def test_chosen_sky_wins_over_a_config() -> None:
     config = _Config()
     config.rules = ({}, {GAME_SKY_BACK}, {}, {123456789: 'C:/sound.ogg'})

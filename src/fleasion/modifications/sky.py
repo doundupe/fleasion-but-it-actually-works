@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sys
+import tempfile
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -32,6 +34,11 @@ OWN_PREFIX = 'own-'
 # Faces of the chosen skies, at a path that stays the same between runs
 _SKIES_DIR = CONFIG_DIR / 'skies'
 _JPEG_QUALITY = 92
+# Faces for games that show one image on all four sides
+_ONE_SIDE_FOLDER = 'one-side-1'
+_ONE_SIDE_FACES = ('ft', 'up', 'dn')
+# Part of the side, from its left edge, that blends into what follows its right edge
+_BLEND = 0.4
 # A panorama is twice as wide as it is high; allow for slightly cropped ones
 _PANORAMA_RATIO = (1.8, 2.2)
 
@@ -184,19 +191,129 @@ def sky_faces(name: str) -> dict[str, Path]:
     return {face: folder / f'{face}.jpg' for face in FACES}
 
 
+def _look_up(
+    faces: dict[str, NDArray[np.float32]], direction: NDArray[np.floating]
+) -> NDArray[np.float32]:
+    """Return the colours of a sky in the given directions."""
+    x, y, z = direction[..., 0], direction[..., 1], direction[..., 2]
+    ax, ay, az = np.abs(x), np.abs(y), np.abs(z)
+    upright = (ay > ax) & (ay > az)
+    along_x = ~upright & (ax > az)
+    along_z = ~upright & ~along_x
+    # Inverse of face_directions: where on the face, right and up in -1..1
+    places = {
+        'ft': (along_z & (z < 0), x, y, az),
+        'bk': (along_z & (z >= 0), -x, y, az),
+        'lf': (along_x & (x >= 0), z, y, ax),
+        'rt': (along_x & (x < 0), -z, y, ax),
+        'up': (upright & (y >= 0), -z, x, ay),
+        'dn': (upright & (y < 0), -z, -x, ay),
+    }
+    colours = np.zeros(direction.shape, np.float32)
+    for face, (chosen, right, up, depth) in places.items():
+        if not chosen.any():
+            continue
+        pixels = faces[face]
+        size = pixels.shape[0]
+        column = np.clip((right[chosen] / depth[chosen] + 1) / 2 * size - 0.5, 0, size - 1)
+        row = np.clip((1 - up[chosen] / depth[chosen]) / 2 * size - 0.5, 0, size - 1)
+        left, top = column.astype(int), row.astype(int)
+        beside, below = np.minimum(left + 1, size - 1), np.minimum(top + 1, size - 1)
+        across, down = (column - left)[:, None], (row - top)[:, None]
+        upper = pixels[top, left] * (1 - across) + pixels[top, beside] * across
+        lower = pixels[below, left] * (1 - across) + pixels[below, beside] * across
+        colours[chosen] = upper * (1 - down) + lower * down
+    return colours
+
+
+def _smooth(value: NDArray[np.floating]) -> NDArray[np.floating]:
+    value = np.clip(value, 0, 1)
+    return value * value * (3 - 2 * value)
+
+
+def _one_side_face(faces: dict[str, NDArray[np.float32]], face: str) -> Image.Image:
+    """Draw a face of a sky whose four sides are all the same picture.
+
+    Each side is the front, with its left edge blended into what follows the
+    right one, so it joins up with itself. The top and bottom join those sides
+    at their edges and are the normal ones further in.
+    """
+    from PIL import Image
+
+    direction = face_directions(face, FACE_SIZE)
+    x, y, z = direction[..., 0], direction[..., 1], direction[..., 2]
+    # Turned by quarters to between -45 and 45 degrees from the front
+    turn = np.arctan2(x, -z)
+    turn = (turn + np.pi / 4) % (np.pi / 2) - np.pi / 4
+    level = np.hypot(x, z)
+
+    def seen(angle: NDArray[np.floating]) -> NDArray[np.float32]:
+        turned = np.stack([np.sin(angle) * level, y, -np.cos(angle) * level], axis=-1)
+        return _look_up(faces, turned.astype(np.float32))
+
+    own = _smooth((turn + np.pi / 4) / (np.pi / 2 * _BLEND))[..., None]
+    colours = seen(turn) * own + seen(turn + np.pi / 2) * (1 - own)
+    if face != 'ft':
+        edge = np.maximum(np.abs(x), np.abs(z)) / np.abs(y)
+        near = _smooth((edge - 0.45) / 0.5)[..., None]
+        colours = colours * near + _look_up(faces, direction) * (1 - near)
+    return Image.fromarray(np.clip(colours + 0.5, 0, 255).astype(np.uint8))
+
+
+def one_side_faces(name: str) -> dict[str, Path]:
+    """Return the faces of a sky for games that show one image on all four sides."""
+    from PIL import Image
+
+    faces = sky_faces(name)
+    if not faces or faces['ft'].read_bytes() == faces['bk'].read_bytes():
+        # The sides are already the same
+        return faces
+    folder = _SKIES_DIR / name / _ONE_SIDE_FOLDER
+    drawn = {face: folder / f'{face}.jpg' for face in _ONE_SIDE_FACES}
+    if all(path.is_file() for path in drawn.values()):
+        return faces | drawn
+    try:
+        pixels: dict[str, NDArray[np.float32]] = {}
+        for face, path in faces.items():
+            with Image.open(path) as picture:
+                pixels[face] = np.asarray(picture.convert('RGB'), dtype=np.float32)
+        folder.mkdir(parents=True, exist_ok=True)
+        for face, path in drawn.items():
+            handle, unfinished = tempfile.mkstemp(suffix='.tmp', dir=folder)
+            with os.fdopen(handle, 'wb') as file:
+                _one_side_face(pixels, face).save(
+                    file, 'JPEG', quality=_JPEG_QUALITY, subsampling=0
+                )
+            Path(unfinished).replace(path)
+    except OSError as exc:
+        log_buffer.log('Modifications', f'Could not draw the sides of the sky {name}: {exc}')
+        return faces
+    return faces | drawn
+
+
 @cache
-def game_sky_images() -> dict[int, str]:
-    """Return the sky images of known games, with the face each one is shown on."""
+def _game_skies() -> dict[str, Any]:
     try:
         text = (_bundled_dir() / 'game_skies.json').read_text(encoding='utf-8')
-        loaded = cast('dict[str, Any]', json.loads(text))
-        return {int(asset): face for face in FACES for asset in loaded['faces'][face]}
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return cast('dict[str, Any]', json.loads(text))
+    except (OSError, ValueError) as exc:
         log_buffer.log('Modifications', f'Could not read the list of game skies: {exc}')
-        return {}
+        return {'faces': {}, 'one_side': []}
+
+
+def game_sky_images() -> dict[int, str]:
+    """Return the sky images of known games, with the face each one is shown on."""
+    return {asset: face for face, assets in _game_skies()['faces'].items() for asset in assets}
 
 
 def game_sky_replacements(name: str) -> dict[int, str]:
     """Return which file replaces each known game's sky image for a chosen sky."""
     faces = sky_faces(name)
-    return {asset: str(faces[face]) for asset, face in game_sky_images().items()} if faces else {}
+    if not faces:
+        return {}
+    one_side = one_side_faces(name)
+    repeated = set(_game_skies()['one_side'])
+    return {
+        asset: str((one_side if asset in repeated else faces)[face])
+        for asset, face in game_sky_images().items()
+    }
